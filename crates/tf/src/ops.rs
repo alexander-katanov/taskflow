@@ -1,0 +1,997 @@
+//! Status changes and card edits shared by the CLI and the TUI.
+
+use anyhow::{bail, Result};
+use tf_core::model::{self, SUB_STATUSES, TASK_STATUSES};
+use tf_core::store::{normalize_id, now_short};
+use tf_core::{Card, Tracker};
+
+pub fn hist(c: &mut Card, who: &str, text: &str) {
+    c.append("History", &format!("- {} {who}: {text}", now_short()));
+}
+
+/// Validates the transition (and blockers for → In Progress), sets the status, logs it in History.
+pub fn change_status(t: &mut Tracker, id: &str, to: &str, who: &str, note: Option<&str>, force: bool) -> Result<String> {
+    let _s = tf_core::trace::span("status.change").task(&normalize_id(id));
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    let from = c.status();
+    let is_sub = c.parent().is_some();
+    let allowed = if is_sub { SUB_STATUSES } else { TASK_STATUSES };
+    if !allowed.contains(&to) {
+        bail!("invalid status {to:?}; allowed: {}", allowed.join(", "));
+    }
+    if !is_sub && !force && to == "cancelled" && from == "in_progress" {
+        bail!("{id}: a task in progress cannot be closed; pause it first (tf pause {id} / z), then close it");
+    }
+    if !is_sub && !force && from != to && !model::task_transition_ok(&from, to) {
+        bail!("{id}: {} → {} is not allowed", model::label(&from), model::label(to));
+    }
+    if !is_sub && to == "in_progress" && !force {
+        let ob = t.open_blockers(c);
+        if !ob.is_empty() {
+            let s: Vec<_> = ob.iter().map(|(b, s)| format!("{b} ({s})")).collect();
+            bail!("{id}: open blockers: {}", s.join(", "));
+        }
+    }
+    if !is_sub && !force && to == "review" && !matches!(c.front.get("outcome").as_deref(), Some("success" | "failed")) {
+        bail!("{id}: cannot move to Review without an outcome; run `tf set {id} outcome=success` (or outcome=failed, with why in Summary) first, then `tf mv {id} review`");
+    }
+    let c = t.get_mut(&id)?;
+    c.front.set_raw("status", to);
+    if matches!(to, "done" | "failed" | "cancelled") {
+        // closing again starts a new count
+    } else if tf_core::archive::is_archived(c) {
+        c.front.set_raw("archived", "");
+        hist(c, who, "unarchived (task reopened)");
+    }
+    let mut line = format!("{} → {}", model::label(&from), model::label(to));
+    if let Some(n) = note {
+        line.push_str(": ");
+        line.push_str(n);
+    }
+    hist(c, who, &line);
+    t.save(&id)?;
+    Ok(id)
+}
+
+/// Archives every closed task of the project that was closed more than `archive_after` working
+/// days ago (no-op when the setting is off). Returns the archived ids.
+pub fn archive_old(t: &mut Tracker, who: &str) -> Result<Vec<String>> {
+    let Some(after) = tf_core::archive::threshold(&t.project.card) else { return Ok(vec![]) };
+    let today = tf_core::archive::today();
+    let ids: Vec<String> = t.tasks().filter(|c| tf_core::archive::due(c, after, today)).map(|c| c.id()).collect();
+    for id in &ids {
+        let c = t.get_mut(id)?;
+        c.front.set_raw("archived", &today.format("%Y-%m-%d").to_string());
+        hist(c, who, "archived");
+        t.save(id)?;
+    }
+    Ok(ids)
+}
+
+/// Archives old closed tasks in every project; errors are ignored (best effort, runs at startup).
+pub fn archive_all(who: &str) {
+    let _s = tf_core::trace::span("archive.scan");
+    for p in tf_core::list_projects().unwrap_or_default() {
+        if let Ok(mut t) = Tracker::load(p) {
+            let _ = archive_old(&mut t, who);
+        }
+    }
+}
+
+/// Brings an archived task back into the lists. The archive clock restarts from today
+/// (`unarchived:` in the card), so it is not archived again right away.
+pub fn unarchive(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get_mut(&id)?;
+    if !tf_core::archive::is_archived(c) {
+        bail!("{id}: not archived");
+    }
+    c.front.set_raw("archived", "");
+    c.front.set_raw("unarchived", &tf_core::archive::today().format("%Y-%m-%d").to_string());
+    hist(c, who, "unarchived");
+    t.save(&id)?;
+    Ok(format!("{id} unarchived"))
+}
+
+/// → ToDo. Returns a one-line report (with open blockers, if any).
+pub fn todo(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
+    let id = change_status(t, id, "todo", who, None, false)?;
+    let ob = t.open_blockers(t.get(&id)?);
+    Ok(if ob.is_empty() {
+        match crate::limit::reason() {
+            Some(why) => format!("{id} → ToDo, queued: {why}"),
+            None => format!("{id} → ToDo"),
+        }
+    } else {
+        let s: Vec<_> = ob.iter().map(|(b, s)| format!("{b} ({s})")).collect();
+        format!("{id} → ToDo, waiting for: {}", s.join(", "))
+    })
+}
+
+/// Pause: with a running lead, asks it to stop at a safe point (the run loop then moves the task to
+/// Backlog); without one, moves the task to Backlog right away. Files and lead_session are untouched.
+pub fn pause(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    if c.parent().is_some() {
+        bail!("{id}: only tasks can be paused, not subtasks");
+    }
+    if crate::run::running_lead(t, &id).is_some() || crate::phase::run_alive(t, &id) {
+        if crate::run::pause_requested(t, &id) {
+            return Ok(format!("{id}: pause already requested"));
+        }
+        crate::run::request_pause(t, &id)?;
+        hist(t.get_mut(&id)?, who, "pause requested; the lead stops at a safe point");
+        t.save(&id)?;
+        return Ok(format!("{id}: pause requested, the lead stops at a safe point"));
+    }
+    if c.status() == "backlog" {
+        bail!("{id}: already in Backlog");
+    }
+    if matches!(c.status().as_str(), "done" | "failed" | "cancelled") {
+        bail!("{id}: already closed; `tf reopen {id} --to backlog` brings it back");
+    }
+    // no run alive: a pause file left over from a killed run means nothing now
+    let _ = std::fs::remove_file(crate::phase::pause_path(t, &id));
+    change_status(t, &id, "backlog", who, Some("paused; resume: ToDo"), false)?;
+    Ok(format!("{id} → Backlog (paused)"))
+}
+
+/// Adds an answer under Questions; Needs input → In Progress.
+pub fn answer(t: &mut Tracker, id: &str, text: &str, who: &str) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get_mut(&id)?;
+    c.append("Questions", &format!("  - [{} {who}] {}", now_short(), text.trim()));
+    t.save(&id)?;
+    if t.get(&id)?.status() == "needs_input" {
+        change_status(t, &id, "in_progress", who, Some("answered"), false)?;
+        Ok(format!("{id} → In Progress"))
+    } else {
+        hist(t.get_mut(&id)?, who, "answer/clarification added to Questions");
+        t.save(&id)?;
+        Ok(format!("{id}: recorded"))
+    }
+}
+
+/// Review → Done or Failed. If the card has no outcome (it reached Review without one), `fallback`
+/// ("success" / "failed") is recorded first; without a fallback the user is told what is missing.
+pub fn accept_as(t: &mut Tracker, id: &str, who: &str, fallback: Option<&str>) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    if c.status() == "review" && !matches!(c.front.get("outcome").as_deref(), Some("success" | "failed")) {
+        match fallback {
+            Some(o) => {
+                let c = t.get_mut(&id)?;
+                c.front.set_raw("outcome", o);
+                hist(c, who, &format!("outcome was empty, set to {o} on accept"));
+                t.save(&id)?;
+            }
+            None => bail!("{id}: no outcome (the lead didn't set it); accept as done or failed: tf set {id} outcome=success|failed"),
+        }
+    }
+    accept(t, &id, who)
+}
+
+/// Review → Done or Failed, by the lead's outcome.
+pub fn accept(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
+    let mut sp = tf_core::trace::span("accept").task(&normalize_id(id));
+    let r = accept_inner(t, id, who);
+    sp.result(&r);
+    r
+}
+
+fn accept_inner(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
+    let c = t.get(id)?;
+    if c.status() != "review" {
+        bail!("{}: not in review (now {})", c.id(), model::label(&c.status()));
+    }
+    let to = match c.front.get("outcome").as_deref() {
+        Some("success") => "done",
+        Some("failed") => "failed",
+        o => bail!("{}: outcome = {o:?}; the lead must set success or failed", c.id()),
+    };
+    let id = change_status(t, id, to, who, Some("accepted"), false)?;
+    crate::run::cleanup_closed(t, &id);
+    Ok(format!("{id} → {}", model::label(to)))
+}
+
+/// Review (or any lead state) → ToDo with comments; clears the outcome.
+pub fn reject(t: &mut Tracker, id: &str, text: &str, who: &str) -> Result<String> {
+    let _s = tf_core::trace::span("reject").task(&normalize_id(id));
+    let id = change_status(t, id, "todo", who, Some(&format!("sent back: {text}")), false)?;
+    t.get_mut(&id)?.front.set_raw("outcome", "");
+    t.save(&id)?;
+    Ok(format!("{id} → ToDo"))
+}
+
+/// Closes a task without doing it: Backlog / ToDo / Needs input / Impediment / Review → Cancelled
+/// (outcome cancelled). Not In Progress. Open subtasks are cancelled with it. Tasks blocked by it
+/// are not unblocked (the board marks them); the message and History list them. The copy is
+/// cleaned up as for Done; the branch stays, and so does an open PR.
+pub fn close(t: &mut Tracker, id: &str, reason: Option<&str>, who: &str) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    if c.parent().is_some() {
+        bail!("{id}: only tasks can be closed, not subtasks");
+    }
+    let from = c.status();
+    if from == "in_progress" {
+        bail!("{id}: a task in progress cannot be closed; pause it first (tf pause {id} / z), then close it");
+    }
+    if matches!(from.as_str(), "done" | "failed" | "cancelled") {
+        bail!("{id}: already closed ({})", model::label(&from));
+    }
+    if let Some(pid) = crate::run::running_lead(t, &id) {
+        bail!("{id}: a lead is running (pid {pid}); pause it first, then close");
+    }
+    let open_subs: Vec<String> =
+        t.subtree(&id).iter().filter(|s| !matches!(s.status().as_str(), "done" | "failed" | "cancelled")).map(|s| s.id()).collect();
+    let dependents = dependents_of(t, &id);
+    let has_pr = c.front.get("pr").is_some_and(|p| !p.is_empty()) || c.section("Summary").is_some_and(|s| s.contains("/pull/"));
+    change_status(t, &id, "cancelled", who, None, false)?;
+    for sid in &open_subs {
+        let s = t.get_mut(sid)?;
+        s.front.set_raw("status", "cancelled");
+        hist(s, who, &format!("→ Cancelled (parent {id} closed)"));
+        t.save(sid)?;
+    }
+    let c = t.get_mut(&id)?;
+    c.front.set_raw("outcome", "cancelled");
+    let why = reason.map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(" — {r}")).unwrap_or_default();
+    hist(c, who, &format!("closed: cancelled{why}"));
+    if !open_subs.is_empty() {
+        hist(c, who, &format!("subtasks cancelled with it: {}", open_subs.join(", ")));
+    }
+    if !dependents.is_empty() {
+        hist(c, who, &format!("blocker cancelled, still blocked by it: {}", dependents.join(", ")));
+    }
+    if has_pr {
+        hist(c, who, "note: the PR (if one is open) stays open; the branch is kept");
+    }
+    t.save(&id)?;
+    crate::run::cleanup_closed(t, &id);
+    let mut msg = format!("{id} → Cancelled");
+    if !open_subs.is_empty() {
+        msg.push_str(&format!("; subtasks cancelled: {}", open_subs.join(", ")));
+    }
+    if !dependents.is_empty() {
+        msg.push_str(&format!("; still blocked by it (edit blocked_by or close them): {}", dependents.join(", ")));
+    }
+    Ok(msg)
+}
+
+/// Open tasks that list `id` in blocked_by.
+pub fn dependents_of(t: &Tracker, id: &str) -> Vec<String> {
+    t.tasks()
+        .filter(|o| o.parent().is_none() && o.blocked_by().iter().any(|b| b == id))
+        .filter(|o| !matches!(o.status().as_str(), "done" | "failed" | "cancelled"))
+        .map(|o| o.id())
+        .collect()
+}
+
+/// Done / Failed / Cancelled → Review (default; not for Cancelled), ToDo or Backlog. Review keeps the outcome (Review needs one);
+/// ToDo and Backlog clear it so a new accept decides again. Summary and History stay. The message
+/// says what is not undone: delivery steps, and tasks that started after this one was Done.
+pub fn reopen(t: &mut Tracker, id: &str, to: &str, who: &str, note: Option<&str>) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    if c.parent().is_some() {
+        bail!("{id}: only tasks can be reopened, not subtasks");
+    }
+    let from = c.status();
+    if !matches!(from.as_str(), "done" | "failed" | "cancelled") {
+        bail!("{id}: only a Done, Failed or Cancelled task can be reopened (now {})", model::label(&from));
+    }
+    if from == "cancelled" && to == "review" {
+        bail!("{id}: a Cancelled task has no result to review; reopen --to todo|backlog");
+    }
+    if !matches!(to, "review" | "todo" | "backlog") {
+        bail!("{id}: reopen --to review|todo|backlog (not {to:?})");
+    }
+    let delivered = c.front.get("delivered").filter(|d| !d.is_empty());
+    let started: Vec<String> = t
+        .tasks()
+        .filter(|o| o.parent().is_none() && o.blocked_by().contains(&id))
+        .filter(|o| !matches!(o.status().as_str(), "backlog" | "todo"))
+        .map(|o| format!("{} ({})", o.id(), o.status()))
+        .collect();
+    change_status(t, &id, to, who, Some(&format!("reopened {} → {}", model::label(&from), model::label(to))), false)?;
+    let c = t.get_mut(&id)?;
+    if to != "review" {
+        c.front.set_raw("outcome", "");
+    }
+    if to == "todo" {
+        let why = note.map(|n| format!(" Reason / what to do: {}", n.trim())).unwrap_or_default();
+        hist(c, who, &format!(
+            "note for the lead: this task was closed ({}) and has been reopened for more work; the earlier result, Summary and History are still on the card, outcome is cleared.{why}",
+            model::label(&from)
+        ));
+    } else if let Some(n) = note {
+        hist(c, who, &format!("reopen note: {}", n.trim()));
+    }
+    if delivered.is_some() {
+        hist(c, who, "note: delivery steps already ran and are not undone");
+    }
+    if !started.is_empty() {
+        hist(c, who, &format!("note: started after this was Done: {}", started.join(", ")));
+    }
+    t.save(&id)?;
+    let mut msg = format!("{id} → {} (was {})", model::label(to), model::label(&from));
+    if delivered.is_some() {
+        msg.push_str("; delivery (after_accept) already ran and is not undone");
+    }
+    if !started.is_empty() {
+        msg.push_str(&format!("; started after it was Done: {}", started.join(", ")));
+    }
+    Ok(msg)
+}
+
+/// "created by <who> (claude <short id>)" from the card's `created_by`; None on old cards.
+pub fn created_by_label(c: &Card) -> Option<String> {
+    let v = c.front.get("created_by").filter(|s| !s.trim().is_empty())?;
+    Some(label_of(&v))
+}
+
+/// "by <who> (claude <short id>)[ via T-N]": the author line at the top of the card; None on old cards.
+pub fn author_line(c: &Card) -> Option<String> {
+    let l = created_by_label(c)?;
+    Some(l.replacen("created by", "by", 1))
+}
+
+/// A session tf knows: main or an extra of some project, with its claude conversation id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnownSession {
+    pub project: String,
+    pub name: String,
+    pub id: String,
+}
+
+/// What the author of a card points to.
+#[derive(Debug, PartialEq)]
+pub enum Author {
+    /// a tf session (running or not): open it
+    Session { project: String, name: String },
+    /// not a tf session, but claude can resume this conversation
+    Resume(String),
+    /// shell / tui: nothing to open
+    Closed(String),
+    NotFound,
+}
+
+/// Resolves a card's `created_by` (`<project>/<name> · claude <id>[ · via T-N]`) to a session:
+/// by claude id first (survives renames), then by `<project>/<name>`.
+pub fn resolve_author(created_by: &str, known: &[KnownSession]) -> Author {
+    let head = created_by.split(" · via ").next().unwrap_or("");
+    let (who, id) = match head.split_once(" · claude ") {
+        Some((w, i)) => (w.trim(), Some(i.trim()).filter(|i| !i.is_empty())),
+        None => (head.trim(), None),
+    };
+    let (project, name) = who.split_once('/').unwrap_or(("", who));
+    if let Some(k) = id.and_then(|id| known.iter().find(|k| k.id == id)) {
+        return Author::Session { project: k.project.clone(), name: k.name.clone() };
+    }
+    if let Some(k) = known.iter().find(|k| k.project == project && k.name == name) {
+        return Author::Session { project: k.project.clone(), name: k.name.clone() };
+    }
+    if let Some(id) = id {
+        return Author::Resume(id.to_string());
+    }
+    if name == "tui" || name == "shell" || name.starts_with("shell (") {
+        return Author::Closed(name.split(' ').next().unwrap_or(name).to_string());
+    }
+    Author::NotFound
+}
+
+/// Only the id token is shortened; anything after it (` · via T-N`) is kept as ` via T-N`.
+fn label_of(v: &str) -> String {
+    match v.split_once(" · claude ") {
+        Some((who, rest)) => {
+            let (id, tail) = rest.split_once(" · ").map(|(a, b)| (a, format!(" {b}"))).unwrap_or((rest, String::new()));
+            format!("created by {who} (claude {}){tail}", id.chars().take(8).collect::<String>())
+        }
+        None => format!("created by {}", v.replace(" · ", " ")),
+    }
+}
+
+#[cfg(test)]
+mod author_tests {
+    use super::*;
+    fn k(p: &str, n: &str, id: &str) -> KnownSession {
+        KnownSession { project: p.into(), name: n.into(), id: id.into() }
+    }
+    fn sess(p: &str, n: &str) -> Author {
+        Author::Session { project: p.into(), name: n.into() }
+    }
+
+    #[test]
+    fn resolves() {
+        let known = [k("p", "main", "m1"), k("p", "s2", "i2"), k("q", "s2", "i3")];
+        assert_eq!(resolve_author("p/s2 · claude i2", &known), sess("p", "s2"));
+        // renamed: the id still finds it
+        assert_eq!(resolve_author("p/old · claude i2 · via T-1", &known), sess("p", "s2"));
+        // other project
+        assert_eq!(resolve_author("q/s2 · claude i3", &known), sess("q", "s2"));
+        // by name when the id is unknown or absent
+        assert_eq!(resolve_author("p/s2 · claude zz", &known), sess("p", "s2"));
+        assert_eq!(resolve_author("p/main", &known), sess("p", "main"));
+        // not a tf session
+        assert_eq!(resolve_author("p/T-6 · claude abc", &known), Author::Resume("abc".into()));
+        assert_eq!(resolve_author("p/gone", &known), Author::NotFound);
+        assert_eq!(resolve_author("p/shell (ttys001)", &known), Author::Closed("shell".into()));
+        assert_eq!(resolve_author("p/tui", &known), Author::Closed("tui".into()));
+    }
+
+    #[test]
+    fn line() {
+        assert_eq!(super::label_of("p/s · claude 450f8b00-1 · via T-1").replacen("created by", "by", 1), "by p/s (claude 450f8b00) via T-1");
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    #[test]
+    fn keeps_via() {
+        assert_eq!(super::label_of("p/s1 · claude aaa · via T-1"), "created by p/s1 (claude aaa) via T-1");
+        assert_eq!(super::label_of("p/s1 · claude 450f8b00-1111-2222-3333-444455556666 · via T-1"), "created by p/s1 (claude 450f8b00) via T-1");
+        assert_eq!(super::label_of("p/s1 · claude 450f8b00-1111"), "created by p/s1 (claude 450f8b00)");
+        assert_eq!(super::label_of("p/shell (ttys001)"), "created by p/shell (ttys001)");
+    }
+}
+
+#[cfg(test)]
+mod reopen_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tracker(name: &str, status: &str, outcome: &str) -> Tracker {
+        let dir = std::env::temp_dir().join(format!("tf-reopen-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(dir.join("tasks/T-1.md"), format!("---\nid: T-1\ntitle: \"t\"\nstatus: {status}\noutcome: {outcome}\ndelivered: pr\n---\n\n## Summary\nkeep me\n\n## History\n")).unwrap();
+        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"u\"\nstatus: in_progress\nblocked_by: [T-1]\n---\n\n## History\n").unwrap();
+        let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
+        Tracker::load(project).unwrap()
+    }
+
+    #[test]
+    fn review_keeps_outcome_todo_and_backlog_clear_it() {
+        let mut t = tracker("r", "done", "success");
+        let m = reopen(&mut t, "T-1", "review", "you", None).unwrap();
+        assert!(m.contains("delivery") && m.contains("T-2"), "{m}");
+        let c = t.get("T-1").unwrap();
+        assert_eq!(c.status(), "review");
+        assert_eq!(c.front.get("outcome").as_deref(), Some("success"));
+        assert!(c.section("Summary").unwrap().contains("keep me"));
+        assert!(c.section("History").unwrap().contains("reopened Done → Review"));
+        for to in ["todo", "backlog"] {
+            let mut t = tracker(to, "failed", "failed");
+            reopen(&mut t, "T-1", to, "you", None).unwrap();
+            let c = t.get("T-1").unwrap();
+            assert_eq!(c.status(), to);
+            assert!(c.front.get("outcome").unwrap_or_default().is_empty());
+        }
+    }
+
+    #[test]
+    fn reopen_to_todo_leaves_a_note_for_the_lead() {
+        let mut t = tracker("n", "done", "success");
+        reopen(&mut t, "T-1", "todo", "you", Some("also handle X")).unwrap();
+        let h = t.get("T-1").unwrap().section("History").unwrap();
+        assert!(h.contains("note for the lead") && h.contains("also handle X"), "{h}");
+    }
+
+    #[test]
+    fn close_cancels_subtasks_and_flags_dependents() {
+        let t = tracker("cl", "todo", "");
+        fs::write(t.project.dir.join("tasks/T-1.1.md"), "---\nid: T-1.1\ntitle: \"s\"\nstatus: todo\nparent: T-1\n---\n\n## History\n").unwrap();
+        let mut t = Tracker::load(tf_core::store::Project { name: "x".into(), dir: t.project.dir.clone(), path: None, card: t.project.card.clone() }).unwrap();
+        let m = close(&mut t, "T-1", Some("not needed"), "you").unwrap();
+        assert!(m.contains("T-1.1") && m.contains("T-2"), "{m}");
+        let c = t.get("T-1").unwrap();
+        assert_eq!(c.status(), "cancelled");
+        assert_eq!(c.front.get("outcome").as_deref(), Some("cancelled"));
+        assert!(c.section("History").unwrap().contains("closed: cancelled — not needed"));
+        assert_eq!(t.get("T-1.1").unwrap().status(), "cancelled");
+        // the dependent stays blocked
+        assert_eq!(t.open_blockers(t.get("T-2").unwrap()).len(), 1);
+        assert!(close(&mut t, "T-1", None, "you").is_err());
+        reopen(&mut t, "T-1", "todo", "you", None).unwrap();
+        assert!(reopen(&mut tracker("rv", "cancelled", "cancelled"), "T-1", "review", "you", None).is_err());
+    }
+
+    #[test]
+    fn in_progress_cannot_be_closed() {
+        let mut t = tracker("ip", "in_progress", "");
+        let e = close(&mut t, "T-1", None, "you").unwrap_err().to_string();
+        assert!(e.contains("pause"), "{e}");
+        assert!(change_status(&mut t, "T-1", "cancelled", "you", None, false).is_err());
+    }
+
+    #[test]
+    fn only_closed_tasks_and_valid_targets() {
+        let mut t = tracker("bad", "review", "success");
+        assert!(reopen(&mut t, "T-1", "review", "you", None).is_err());
+        let mut t = tracker("bad2", "done", "success");
+        assert!(reopen(&mut t, "T-1", "in_progress", "you", None).is_err());
+        assert_eq!(t.get("T-1").unwrap().status(), "done");
+    }
+}
+
+#[cfg(test)]
+mod outcome_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn card(id: &str, status: &str, outcome: &str, parent: Option<&str>) -> String {
+        let p = parent.map(|p| format!("parent: {p}\n")).unwrap_or_default();
+        format!("---\nid: {id}\ntitle: \"t\"\nstatus: {status}\n{p}outcome: {outcome}\n---\n\n## History\n")
+    }
+
+    fn tracker(name: &str, status: &str, outcome: &str) -> Tracker {
+        let dir = std::env::temp_dir().join(format!("tf-outcome-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(dir.join("tasks/T-1.md"), card("T-1", status, outcome, None)).unwrap();
+        fs::write(dir.join("tasks/T-1.1.md"), card("T-1.1", "todo", "", Some("T-1"))).unwrap();
+        let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
+        Tracker::load(project).unwrap()
+    }
+
+    #[test]
+    fn review_move_needs_outcome() {
+        let mut t = tracker("mv", "in_progress", "");
+        let e = change_status(&mut t, "T-1", "review", "lead", None, false).unwrap_err().to_string();
+        assert!(e.contains("tf set T-1 outcome=success"), "{e}");
+        assert_eq!(t.get("T-1").unwrap().status(), "in_progress");
+        // --force is not affected; with an outcome the move works
+        t.get_mut("T-1").unwrap().front.set_raw("outcome", "success");
+        change_status(&mut t, "T-1", "review", "lead", None, false).unwrap();
+        let mut t = tracker("mvf", "in_progress", "");
+        change_status(&mut t, "T-1", "review", "main", None, true).unwrap();
+    }
+
+    #[test]
+    fn accept_without_outcome_is_explained_or_decided_by_user() {
+        let mut t = tracker("acc", "review", "");
+        let e = accept(&mut t, "T-1", "you").unwrap_err().to_string();
+        assert!(e.contains("outcome"), "{e}");
+        let e = accept_as(&mut t, "T-1", "you", None).unwrap_err().to_string();
+        assert!(e.contains("no outcome") && e.contains("tf set T-1 outcome="), "{e}");
+        accept_as(&mut t, "T-1", "you", Some("failed")).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "failed");
+        assert_eq!(t.get("T-1").unwrap().front.get("outcome").as_deref(), Some("failed"));
+        let mut t = tracker("acc2", "review", "");
+        accept_as(&mut t, "T-1", "you", Some("success")).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "done");
+    }
+}
+
+#[cfg(test)]
+mod pause_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tracker(name: &str, status: &str) -> Tracker {
+        let dir = std::env::temp_dir().join(format!("tf-pause-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(
+            dir.join("tasks/T-1.md"),
+            format!("---\nid: T-1\ntitle: \"t\"\nstatus: {status}\nlead_session: abc\n---\n\n## History\n"),
+        )
+        .unwrap();
+        let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
+        Tracker::load(project).unwrap()
+    }
+
+    #[test]
+    fn pause_without_lead_goes_to_backlog() {
+        for st in ["todo", "in_progress", "needs_input", "impediment"] {
+            let mut t = tracker(st, st);
+            pause(&mut t, "T-1", "you").unwrap();
+            let c = t.get("T-1").unwrap();
+            assert_eq!(c.status(), "backlog", "{st}");
+            assert_eq!(c.front.get("lead_session").as_deref(), Some("abc"));
+            assert!(c.section("History").unwrap().contains("paused"));
+        }
+        for st in ["backlog", "review", "done"] {
+            let mut t = tracker(st, st);
+            assert!(pause(&mut t, "T-1", "you").is_err(), "{st}");
+        }
+    }
+
+    #[test]
+    fn pause_with_lead_writes_marker() {
+        let mut t = tracker("lead", "in_progress");
+        let dir = t.project.runs_dir().join("T-1");
+        fs::create_dir_all(&dir).unwrap();
+        // this test process stands in for a running lead
+        fs::write(dir.join("lead.pid"), format!("{}\n", std::process::id())).unwrap();
+        let r = pause(&mut t, "T-1", "you").unwrap();
+        assert!(r.contains("requested"), "{r}");
+        assert_eq!(t.get("T-1").unwrap().status(), "in_progress");
+        assert!(dir.join("pause").exists());
+        assert!(pause(&mut t, "T-1", "you").unwrap().contains("already"));
+    }
+
+    #[test]
+    fn pause_during_preparation_writes_marker_and_stale_file_is_dropped() {
+        // a run process that is preparing (no lead pid yet) counts as a live run
+        let mut t = tracker("prep", "in_progress");
+        crate::phase::write(&t, "T-1", crate::phase::PREPARING, "git fetch 1/2", std::process::id(), 0);
+        assert!(pause(&mut t, "T-1", "you").unwrap().contains("requested"));
+        assert!(crate::run::pause_requested(&t, "T-1"));
+        // the run died: pause now moves to Backlog and drops the leftover file
+        let mut t = tracker("stale", "in_progress");
+        crate::run::request_pause(&t, "T-1").unwrap();
+        pause(&mut t, "T-1", "you").unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "backlog");
+        assert!(!crate::run::pause_requested(&t, "T-1"));
+    }
+
+    #[test]
+    fn settle_pause_applies_new_request_and_drops_old_one() {
+        let mut t = tracker("settle", "in_progress");
+        // previous run ended long ago: a newer pause request applies at once
+        let p = crate::phase::state_path(&t, "T-1");
+        crate::phase::write_at(&p, crate::phase::FINISHED, "", 0, 0, 1000);
+        crate::run::request_pause(&t, "T-1").unwrap();
+        assert!(crate::run::settle_pause(&mut t, "T-1").unwrap());
+        let t2 = Tracker::load(t.project.clone()).unwrap();
+        let c = t2.get("T-1").unwrap();
+        assert_eq!(c.status(), "backlog");
+        assert!(c.section("History").unwrap().contains("paused while waiting to start"));
+        assert!(!crate::run::pause_requested(&t2, "T-1"));
+
+        // a request older than the last state (leftover of a killed run) is dropped, no pause
+        let mut t = tracker("settle2", "in_progress");
+        crate::run::request_pause(&t, "T-1").unwrap();
+        let p = crate::phase::state_path(&t, "T-1");
+        crate::phase::write_at(&p, crate::phase::FINISHED, "", 0, 0, crate::phase::now() + 100);
+        assert!(!crate::run::settle_pause(&mut t, "T-1").unwrap());
+        assert_eq!(Tracker::load(t.project.clone()).unwrap().get("T-1").unwrap().status(), "in_progress");
+        assert!(!crate::run::pause_requested(&t, "T-1"));
+
+        // no state at all: leftover, dropped
+        let mut t = tracker("settle3", "in_progress");
+        crate::run::request_pause(&t, "T-1").unwrap();
+        assert!(!crate::run::settle_pause(&mut t, "T-1").unwrap());
+        assert!(!crate::run::pause_requested(&t, "T-1"));
+    }
+}
+
+pub const MODELS: &[&str] = &["opus", "sonnet", "haiku"];
+pub const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
+
+/// A base branch name as stored on the card: no `origin/` prefix, no spaces; "" = unset.
+pub fn clean_base(b: &str) -> Result<String> {
+    let b = b.trim();
+    let b = b.strip_prefix("origin/").unwrap_or(b);
+    if b.chars().any(|c| c.is_whitespace() || c == '~' || c == '^' || c == ':') || b.starts_with('-') || b.contains("..") {
+        bail!("{b:?} is not a valid branch name");
+    }
+    Ok(b.to_string())
+}
+
+/// What `edit_task` may change. `None` leaves the field alone.
+#[derive(Default, Clone)]
+pub struct TaskEdit {
+    pub title: Option<String>,
+    pub desc: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    /// Base branch ("" = back to the repo's default branch).
+    pub base: Option<String>,
+    /// Browser for the lead: "off" | "chrome" ("" = back to the project's setting). Never set by a lead.
+    pub browser: Option<String>,
+    /// Repos of the project the task works in (empty = all). Only in Backlog / ToDo: copies are made at the start.
+    pub repos: Option<Vec<String>>,
+    /// The description the editor was opened with: if the card's differs now, the save is refused.
+    pub expect_desc: Option<String>,
+}
+
+/// Edits a task's title, description, lead model and lead effort; every other section stays as it is.
+/// Refused while its lead runs. Model and effort only change in Backlog / ToDo (a later run would
+/// not pick them up for a lead that has already worked). One History line lists what changed.
+pub fn edit_task(t: &mut Tracker, id: &str, e: &TaskEdit, who: &str) -> Result<String> {
+    let id = normalize_id(id);
+    let c = t.get(&id)?;
+    if c.parent().is_some() {
+        bail!("{id}: only tasks can be edited, not subtasks");
+    }
+    // the lead itself may record the base it found in the description while it runs
+    let only_base_by_lead = who == "lead" && e.base.is_some() && e.title.is_none() && e.desc.is_none() && e.model.is_none() && e.effort.is_none() && e.browser.is_none() && e.repos.is_none();
+    if let Some(pid) = crate::run::running_lead(t, &id).filter(|_| !only_base_by_lead) {
+        bail!("{id}: a lead is running (pid {pid}); wait for it to stop");
+    }
+    if e.browser.is_some() && who == "lead" {
+        bail!("only the human can give a task a browser; ask with tf ask");
+    }
+    if let Some(b) = &e.browser {
+        if !matches!(b.as_str(), "" | "off" | "chrome") {
+            bail!("unknown browser {b:?}; allowed: off, chrome (\"\" = the project's setting)");
+        }
+    }
+    let status = c.status();
+    if (e.model.is_some() || e.effort.is_some() || e.repos.is_some()) && !matches!(status.as_str(), "backlog" | "todo") {
+        bail!("{id} is {}: model, effort and repos can be changed only in Backlog or ToDo", model::label(&status));
+    }
+    if let Some(m) = &e.model {
+        if !MODELS.contains(&m.as_str()) {
+            bail!("unknown model {m:?}; allowed: {}", MODELS.join(", "));
+        }
+    }
+    if let Some(f) = &e.effort {
+        if !EFFORTS.contains(&f.as_str()) {
+            bail!("unknown effort {f:?}; allowed: {}", EFFORTS.join(", "));
+        }
+    }
+    if matches!(&e.title, Some(x) if x.trim().is_empty()) {
+        bail!("the title cannot be empty");
+    }
+    let cur_desc = c.section("Description").unwrap_or_default();
+    if let Some(exp) = &e.expect_desc {
+        if exp.trim() != cur_desc.trim() {
+            bail!("{id}: the description changed while you were editing; nothing saved (open the editor again)");
+        }
+    }
+    let mut changed: Vec<String> = vec![];
+    let c = t.get_mut(&id)?;
+    if let Some(x) = e.title.as_deref().map(str::trim) {
+        if c.title() != x {
+            c.front.set("title", x);
+            changed.push("title".into());
+        }
+    }
+    if let Some(d) = e.desc.as_deref().map(str::trim) {
+        if d != cur_desc.trim() {
+            c.set_section("Description", d);
+            changed.push("description".into());
+        }
+    }
+    if let Some(m) = &e.model {
+        if c.front.get("lead_model").as_deref() != Some(m) {
+            c.front.set("lead_model", m);
+            c.front.set_raw("lead_model_pinned", "yes");
+            changed.push(format!("model → {m}"));
+        } else if c.front.get("lead_model_pinned").as_deref() != Some("yes") {
+            c.front.set_raw("lead_model_pinned", "yes");
+            changed.push(format!("model {m} pinned"));
+        }
+    }
+    if let Some(f) = &e.effort {
+        if c.front.get("lead_effort").unwrap_or_else(|| "default".into()) != *f {
+            c.front.set("lead_effort", f);
+            c.front.set_raw("lead_effort_pinned", "yes");
+            changed.push(format!("effort → {f}"));
+        } else if c.front.get("lead_effort_pinned").as_deref() != Some("yes") {
+            c.front.set_raw("lead_effort_pinned", "yes");
+            changed.push(format!("effort {f} pinned"));
+        }
+    }
+    if let Some(b) = &e.base {
+        let b = clean_base(b)?;
+        if c.front.get("base").unwrap_or_default() != b {
+            c.front.set("base", &b);
+            changed.push(if b.is_empty() { "base → default branch".into() } else { format!("base → {b}") });
+        }
+    }
+    if let Some(b) = &e.browser {
+        if c.front.get("browser").unwrap_or_default() != *b {
+            c.front.set("browser", b);
+            changed.push(if b.is_empty() { "browser → project setting".into() } else { format!("browser → {b}") });
+        }
+    }
+    if let Some(r) = &e.repos {
+        if c.front.get_list("repos") != *r {
+            c.front.set_list("repos", r);
+            changed.push(if r.is_empty() { "repos → all".into() } else { format!("repos → {}", r.join(", ")) });
+        }
+    }
+    if changed.is_empty() {
+        return Ok(format!("{id}: nothing changed"));
+    }
+    let line = format!("edited {}", changed.join(" / "));
+    hist(c, who, &line);
+    t.save(&id)?;
+    Ok(format!("{id}: {line}"))
+}
+
+#[cfg(test)]
+mod edit_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tracker(name: &str, status: &str) -> Tracker {
+        let dir = std::env::temp_dir().join(format!("tf-edit-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(
+            dir.join("tasks/T-1.md"),
+            format!("---\nid: T-1\ntitle: \"t\"\nstatus: {status}\nlead_model: sonnet\n---\n\n## Description\nold\n\n## Acceptance\n- [ ] a\n\n## Plan\nthe plan\n\n## History\n- x\n"),
+        )
+        .unwrap();
+        let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
+        Tracker::load(project).unwrap()
+    }
+
+    fn reload(t: &Tracker) -> Tracker {
+        Tracker::load(t.project.clone()).unwrap()
+    }
+
+    #[test]
+    fn round_trip_keeps_other_sections() {
+        let mut t = tracker("rt", "todo");
+        let e = TaskEdit {
+            title: Some("new title".into()),
+            desc: Some("new\nmulti line".into()),
+            model: Some("opus".into()),
+            effort: Some("high".into()),
+            ..Default::default()
+        };
+        edit_task(&mut t, "t-1", &e, "you").unwrap();
+        let t = reload(&t);
+        let c = t.get("T-1").unwrap();
+        assert_eq!(c.title(), "new title");
+        assert_eq!(c.section("Description").unwrap(), "new\nmulti line");
+        assert_eq!(c.front.get("lead_model").as_deref(), Some("opus"));
+        assert_eq!(c.front.get("lead_effort").as_deref(), Some("high"));
+        assert_eq!(c.section("Acceptance").unwrap(), "- [ ] a");
+        assert_eq!(c.section("Plan").unwrap(), "the plan");
+        let h = c.section("History").unwrap();
+        assert!(h.starts_with("- x"));
+        assert!(h.contains("you: edited title / description / model → opus / effort → high"), "{h}");
+    }
+
+    #[test]
+    fn description_only_in_any_status_but_model_only_early() {
+        let mut t = tracker("st", "in_progress");
+        let d = TaskEdit { desc: Some("better".into()), ..Default::default() };
+        edit_task(&mut t, "T-1", &d, "you").unwrap();
+        assert_eq!(t.get("T-1").unwrap().section("Description").unwrap(), "better");
+        let m = TaskEdit { model: Some("opus".into()), ..Default::default() };
+        assert!(edit_task(&mut t, "T-1", &m, "you").is_err());
+        let f = TaskEdit { effort: Some("low".into()), ..Default::default() };
+        assert!(edit_task(&mut t, "T-1", &f, "you").is_err());
+    }
+
+    #[test]
+    fn base_is_edited_in_any_status_and_cleaned() {
+        let mut t = tracker("base", "review");
+        let e = TaskEdit { base: Some("origin/release/1.2".into()), ..Default::default() };
+        edit_task(&mut t, "T-1", &e, "you").unwrap();
+        let t = reload(&t);
+        assert_eq!(t.get("T-1").unwrap().front.get("base").as_deref(), Some("release/1.2"));
+        assert!(t.get("T-1").unwrap().section("History").unwrap().contains("edited base → release/1.2"));
+        assert!(clean_base("a b").is_err() && clean_base("-x").is_err());
+        assert_eq!(clean_base("").unwrap(), "");
+    }
+
+    #[test]
+    fn browser_is_set_by_the_human_only() {
+        let mut t = tracker("browser", "in_progress");
+        let e = TaskEdit { browser: Some("chrome".into()), ..Default::default() };
+        assert!(edit_task(&mut t, "T-1", &e, "lead").is_err());
+        edit_task(&mut t, "T-1", &e, "you").unwrap();
+        assert_eq!(reload(&t).get("T-1").unwrap().front.get("browser").as_deref(), Some("chrome"));
+        assert!(edit_task(&mut t, "T-1", &TaskEdit { browser: Some("firefox".into()), ..Default::default() }, "you").is_err());
+    }
+
+    #[test]
+    fn new_card_records_the_filing_session() {
+        let mut t = tracker("createdby", "backlog");
+        let id = t.create(tf_core::store::NewTask { title: "n".into(), author: "main(portability)".into(), created_by: "x/portability · claude 3f2a9c1de5".into(), ..Default::default() }).unwrap();
+        let c = t.get(&id).unwrap();
+        assert_eq!(c.front.get("created_by").as_deref(), Some("x/portability · claude 3f2a9c1de5"));
+        assert!(c.section("History").unwrap().contains("main(portability): created"));
+        assert_eq!(created_by_label(c).unwrap(), "created by x/portability (claude 3f2a9c1d)");
+        let id = t.create(tf_core::store::NewTask { title: "n".into(), author: "main".into(), ..Default::default() }).unwrap();
+        assert!(t.get(&id).unwrap().front.get("created_by").is_none());
+        assert!(created_by_label(t.get(&id).unwrap()).is_none());
+    }
+
+    #[test]
+    fn repos_are_set_before_the_lead_starts() {
+        let mut t = tracker("repos", "backlog");
+        let e = TaskEdit { repos: Some(vec!["a".into(), "b".into()]), ..Default::default() };
+        edit_task(&mut t, "T-1", &e, "you").unwrap();
+        assert_eq!(reload(&t).get("T-1").unwrap().front.get_list("repos"), vec!["a", "b"]);
+        edit_task(&mut t, "T-1", &TaskEdit { repos: Some(vec![]), ..Default::default() }, "you").unwrap();
+        assert!(reload(&t).get("T-1").unwrap().front.get_list("repos").is_empty());
+        // tf new --repos
+        let id = t.create(tf_core::store::NewTask { title: "x".into(), repos: vec!["a".into()], author: "you".into(), ..Default::default() }).unwrap();
+        assert_eq!(reload(&t).get(&id).unwrap().front.get_list("repos"), vec!["a"]);
+        let mut t = tracker("repos2", "in_progress");
+        assert!(edit_task(&mut t, "T-1", &e, "you").is_err());
+    }
+
+    #[test]
+    fn rejects_bad_values_and_noop() {
+        let mut t = tracker("bad", "backlog");
+        assert!(edit_task(&mut t, "T-1", &TaskEdit { model: Some("gpt".into()), ..Default::default() }, "you").is_err());
+        assert!(edit_task(&mut t, "T-1", &TaskEdit { effort: Some("huge".into()), ..Default::default() }, "you").is_err());
+        assert!(edit_task(&mut t, "T-1", &TaskEdit { title: Some("  ".into()), ..Default::default() }, "you").is_err());
+        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you").unwrap();
+        // the same model is not a change, but it pins it (auto model selection leaves it alone)
+        assert!(r.contains("model sonnet pinned"));
+        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you").unwrap();
+        assert!(r.contains("nothing changed"));
+    }
+
+    #[test]
+    fn refused_while_lead_runs() {
+        let mut t = tracker("run", "in_progress");
+        let dir = t.project.runs_dir().join("T-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lead.pid"), format!("{}\n", std::process::id())).unwrap();
+        let e = TaskEdit { desc: Some("x".into()), ..Default::default() };
+        let err = edit_task(&mut t, "T-1", &e, "you").unwrap_err().to_string();
+        assert!(err.contains("lead is running"), "{err}");
+        assert_eq!(t.get("T-1").unwrap().section("Description").unwrap(), "old");
+    }
+
+    #[test]
+    fn stale_description_is_refused() {
+        let mut t = tracker("stale", "todo");
+        let e = TaskEdit { desc: Some("mine".into()), expect_desc: Some("something else".into()), ..Default::default() };
+        let err = edit_task(&mut t, "T-1", &e, "you").unwrap_err().to_string();
+        assert!(err.contains("changed while"), "{err}");
+        let ok = TaskEdit { desc: Some("mine".into()), expect_desc: Some("old".into()), ..Default::default() };
+        edit_task(&mut t, "T-1", &ok, "you").unwrap();
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn tracker(name: &str) -> Tracker {
+        let dir = std::env::temp_dir().join(format!("tf-archive-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(dir.join("tasks/T-1.md"), "---\nid: T-1\ntitle: \"old\"\nstatus: done\noutcome: success\n---\n\n## History\n- 01-05 10:00 you: Review → Done: accepted\n").unwrap();
+        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"blocked\"\nstatus: todo\nblocked_by: [T-1]\n---\n\n## History\n").unwrap();
+        let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
+        Tracker::load(project).unwrap()
+    }
+
+    #[test]
+    fn archive_unarchive_and_reopen() {
+        let mut t = tracker("a");
+        assert_eq!(archive_old(&mut t, "tf").unwrap(), vec!["T-1"]);
+        assert!(archive_old(&mut t, "tf").unwrap().is_empty());
+        assert_eq!(t.listed().count(), 1);
+        assert_eq!(t.archived().count(), 1);
+        // still known: blockers count as done, ids are not reused, the file is on disk and reloads archived
+        assert!(t.open_blockers(t.get("T-2").unwrap()).is_empty());
+        assert_eq!(t.get("T-1").unwrap().section("History").unwrap().lines().last().unwrap().ends_with("tf: archived"), true);
+        let t2 = Tracker::load(t.project.clone()).unwrap();
+        assert_eq!(t2.archived().count(), 1);
+        unarchive(&mut t, "T-1", "you").unwrap();
+        assert_eq!(t.listed().count(), 2);
+        assert!(unarchive(&mut t, "T-1", "you").is_err());
+        assert!(archive_old(&mut t, "tf").unwrap().is_empty(), "the clock restarts after unarchive");
+        // reopening an archived task unarchives it
+        let mut t = tracker("b");
+        archive_old(&mut t, "tf").unwrap();
+        reopen(&mut t, "T-1", "todo", "you", None).unwrap();
+        assert_eq!(t.archived().count(), 0);
+        assert!(t.get("T-1").unwrap().section("History").unwrap().contains("unarchived"));
+        // setting off disables
+        let mut t = tracker("c");
+        t.project.card.front.set_raw("archive_after", "off");
+        assert!(archive_old(&mut t, "tf").unwrap().is_empty());
+    }
+}

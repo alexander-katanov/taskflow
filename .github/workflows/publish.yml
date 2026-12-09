@@ -1,0 +1,62 @@
+name: Release
+
+# Builds tf for macOS arm64 and publishes a GitHub Release when a tag vX.Y.Z is pushed.
+# The tag comes with the exported release commit; its message is used as the release notes.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+env:
+  TARGET: aarch64-apple-darwin
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Check the tag against Cargo.toml
+        run: |
+          set -euo pipefail
+          version=$(awk '
+            /^\[/ { in_pkg = ($0 ~ /^\[workspace\.package\][[:space:]]*$/); next }
+            in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
+              v = $0; sub(/^[^"]*"/, "", v); sub(/".*$/, "", v); print v; exit
+            }' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"; exit 1
+          fi
+
+      - name: Add Rust target
+        run: rustup target add "$TARGET"
+
+      - name: Build
+        env:
+          TF_VERSION: ${{ github.ref_name }}
+        run: cargo build --release --locked -p tf --target "$TARGET"
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          archive="tf-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          mkdir -p dist
+          tar -czf "dist/$archive" -C "target/$TARGET/release" tf
+          (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
+          ls -l dist
+
+      - name: Release notes
+        run: |
+          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '1{/^taskflow v/d;}' | sed '/./,$!d' > notes.md
+          if [ ! -s notes.md ]; then echo "Release $GITHUB_REF_NAME" > notes.md; fi
+          cat notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag

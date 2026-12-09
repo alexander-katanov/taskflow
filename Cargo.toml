@@ -1,0 +1,12 @@
+[workspace]
+members = ["crates/core", "crates/tf"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+
+# vt100 0.15.2 panics when scrolled back further than one screen; see vendor/vt100/src/grid.rs (visible_rows)
+# Also patched: vendor/vt100/src/screen.rs u8::max_value() -> u8::MAX (deprecation warning). Keep both on a vt100 update.
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }

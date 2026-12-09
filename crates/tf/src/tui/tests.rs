@@ -1,0 +1,1277 @@
+use super::*;
+use super::settings::*;
+use std::collections::BTreeMap;
+
+fn test_form(status: &str) -> Form {
+    Form {
+        id: Some("T-1".into()),
+        tab: 0,
+        row: 0,
+        status: status.into(),
+        title: "Fix it".into(),
+        model: "sonnet".into(),
+        effort: "default".into(),
+        browser: String::new(),
+        base: String::new(),
+        orig_title: "Fix it".into(),
+        orig_model: "sonnet".into(),
+        orig_effort: "default".into(),
+        orig_browser: String::new(),
+        orig_base: String::new(),
+        repos: vec![],
+        orig_repos: vec![],
+        project_repos: vec!["a".into(), "b".into(), "c".into()],
+        pick: None,
+        orig_desc: String::new(),
+        model_set: false,
+        effort_set: false,
+        blocked_by: String::new(),
+        risk: "medium".into(),
+        project_model: "sonnet".into(),
+        project_effort: "medium".into(),
+        project_browser: "off".into(),
+        desc: Input::new(InputKind::NewSession, String::new()),
+        text: None,
+        rect: Default::default(),
+    }
+}
+
+#[test]
+fn editor_choices_cycle_and_lock_after_start() {
+    assert!(test_form("todo").early() && test_form("backlog").early());
+    assert!(!test_form("in_progress").early());
+    let mut f = test_form("in_progress");
+    assert!(!f.step(1, 1) && !f.step(2, 1), "model and effort are locked after the lead started");
+    assert!(f.step(3, 1));
+    assert_eq!(f.browser, "off");
+    let rows = f.rows();
+    assert!(rows[1].source.contains("only in Backlog / ToDo") && rows[1].dim);
+}
+
+#[test]
+fn form_repos_row_picks_some_of_the_projects_repos() {
+    let f = test_form("todo");
+    let r = f.rows();
+    assert_eq!(r[7].label, "repos");
+    assert_eq!(r[7].value, "all");
+    let mut app = app_with_sessions();
+    app.form = Some(f);
+    let key = |app: &mut App, c: KeyCode| app.form_key(KeyEvent::new(c, KeyModifiers::NONE));
+    app.form.as_mut().unwrap().row = 7;
+    key(&mut app, KeyCode::Enter);
+    assert_eq!(app.form.as_ref().unwrap().pick, Some(0));
+    key(&mut app, KeyCode::Char(' ')); // toggles a
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Char(' ')); // and c
+    key(&mut app, KeyCode::Enter);
+    let f = app.form.as_ref().unwrap();
+    assert!(f.pick.is_none());
+    assert_eq!(f.repos, vec!["a".to_string(), "c".to_string()]);
+    assert_eq!(f.rows()[7].value, "a, c");
+    // locked once the lead has started, and with a single repo
+    assert!(test_form("in_progress").rows()[7].source.contains("only in Backlog / ToDo"));
+    let mut one = test_form("todo");
+    one.project_repos = vec!["a".into()];
+    assert!(one.rows()[7].source.contains("one repo"));
+}
+
+#[test]
+fn form_rows_show_source_and_inheritance() {
+    let mut f = test_form("todo");
+    let r = f.rows();
+    assert_eq!(r.len(), 8);
+    assert!(r[3].value == "project" && r[3].source.contains("(= off)") && r[3].dim && !r[3].bold, "browser inherited");
+    assert!(r[1].dim && r[1].source.contains("(project: sonnet)"), "model inherited");
+    f.step(3, 1);
+    f.step(3, 1);
+    let r = f.rows();
+    assert_eq!(r[3].value, "🌐 chrome");
+    assert!(r[3].bold && !r[3].dim && r[3].source.contains("project: off"));
+    f.step(1, 1);
+    let r = f.rows();
+    assert!(r[1].bold && !r[1].dim, "a model that differs from the project is bold");
+    assert!(r[5].source.contains("read-only") && r[6].source.contains("set by the lead"));
+}
+
+#[test]
+fn form_draws_and_keys_work() {
+    let mut app = app_with_sessions();
+    app.form = Some(test_form("todo"));
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    let text = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| -> String { t.backend().buffer().content().iter().map(|c| c.symbol()).collect() };
+    t.draw(|f| app.draw_form(f, f.area())).unwrap();
+    let s = text(&t);
+    for w in ["Settings", "Description", "browser", "(= off)", "ctrl+s save", "base branch", "(repo default)"] {
+        assert!(s.contains(w), "missing {w:?}");
+    }
+    // arrows: down to browser (row 3), right → off, right → chrome
+    for k in ["down", "down", "down", "right", "right"] {
+        for e in key(k) {
+            app.on_key(e);
+        }
+    }
+    assert_eq!(app.form.as_ref().unwrap().browser, "chrome");
+    // ctrl+o alias cycles on
+    app.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+    assert_eq!(app.form.as_ref().unwrap().browser, "");
+    // tab → description tab: typing edits the description only
+    for e in key("tab") {
+        app.on_key(e);
+    }
+    app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+    let f = app.form.as_ref().unwrap();
+    assert_eq!((f.tab, f.desc.buf.as_str()), (1, "x"));
+    t.draw(|f| app.draw_form(f, f.area())).unwrap();
+    assert!(text(&t).contains("alt+enter newline"));
+    // esc cancels
+    for e in key("esc") {
+        app.on_key(e);
+    }
+    assert!(app.form.is_none());
+}
+
+#[test]
+fn form_click_changes_a_value_and_switches_tabs() {
+    let mut app = app_with_sessions();
+    app.form = Some(test_form("todo"));
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 30)).unwrap();
+    t.draw(|f| app.draw_form(f, f.area())).unwrap();
+    let r = app.form.as_ref().unwrap().rect.get();
+    // the browser row is the 4th: click it
+    app.form_click(r.x + 20, r.y + 3 + 3);
+    assert_eq!(app.form.as_ref().unwrap().browser, "off");
+    assert_eq!(app.form.as_ref().unwrap().row, 3);
+    // the Description tab label
+    let (a, _) = form_tab_ranges()[1];
+    app.form_click(r.x + 1 + a + 2, r.y + 1);
+    assert_eq!(app.form.as_ref().unwrap().tab, 1);
+}
+
+fn inp(text: &str) -> Input {
+    let mut i = Input::new(InputKind::NewSession, String::new());
+    i.set(text.into());
+    i
+}
+fn press(i: &mut Input, code: KeyCode, m: KeyModifiers) {
+    assert!(edit_key(i, &KeyEvent::new(code, m)));
+}
+
+#[test]
+fn shift_enter_and_alt_enter_insert_a_newline() {
+    for m in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+        let mut i = inp("ab");
+        press(&mut i, KeyCode::Enter, m);
+        i.insert("c");
+        assert_eq!(i.buf, "ab\nc");
+    }
+    // plain enter is not an editing key: it sends
+    let mut i = inp("ab");
+    assert!(!edit_key(&mut i, &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+}
+
+#[test]
+fn input_edits_in_the_middle_by_chars() {
+    let mut i = inp("αβγδεζ ηθι");
+    for _ in 0..3 {
+        press(&mut i, KeyCode::Left, KeyModifiers::NONE);
+    }
+    press(&mut i, KeyCode::Char('ω'), KeyModifiers::NONE);
+    assert_eq!(i.buf, "αβγδεζ ωηθι");
+    press(&mut i, KeyCode::Backspace, KeyModifiers::NONE);
+    press(&mut i, KeyCode::Delete, KeyModifiers::NONE);
+    assert_eq!(i.buf, "αβγδεζ θι");
+    i.insert("κλ");
+    assert_eq!(i.buf, "αβγδεζ κλθι");
+}
+
+#[test]
+fn input_words_and_ctrl_w() {
+    let mut i = inp("αβγδ εζη θικ");
+    press(&mut i, KeyCode::Char('b'), KeyModifiers::ALT);
+    assert_eq!(i.cur, 9);
+    press(&mut i, KeyCode::Left, KeyModifiers::ALT);
+    assert_eq!(i.cur, 5);
+    press(&mut i, KeyCode::Right, KeyModifiers::ALT);
+    assert_eq!(i.cur, 8);
+    press(&mut i, KeyCode::Char('f'), KeyModifiers::ALT);
+    assert_eq!(i.cur, 12);
+    press(&mut i, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(i.buf, "αβγδ εζη ");
+    press(&mut i, KeyCode::Left, KeyModifiers::ALT);
+    press(&mut i, KeyCode::Left, KeyModifiers::ALT);
+    press(&mut i, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(i.buf, "αβγδ εζη ");
+    i.cur = 8;
+    press(&mut i, KeyCode::Char('w'), KeyModifiers::CONTROL);
+    assert_eq!(i.buf, "αβγδ  ");
+    press(&mut i, KeyCode::Char('\u{17}'), KeyModifiers::NONE);
+    assert_eq!(i.buf, " ");
+}
+
+#[test]
+fn input_moves_between_lines() {
+    let mut i = inp("abcd\nef\nghijk");
+    i.cur = 3;
+    i.down();
+    assert_eq!(i.cur, 7); // end of "ef"
+    i.down();
+    assert_eq!(i.cur, 10); // col 2 of "ghijk"
+    i.down();
+    assert_eq!(i.cur, 13);
+    i.up();
+    i.up();
+    assert_eq!(i.cur, 2);
+    i.up();
+    assert_eq!(i.cur, 0);
+    i.cur = 7;
+    i.home();
+    assert_eq!(i.cur, 5);
+    i.end();
+    assert_eq!(i.cur, 7);
+    i.kill_to_start();
+    assert_eq!(i.buf, "abcd\n\nghijk");
+    press(&mut i, KeyCode::Enter, KeyModifiers::ALT);
+    assert_eq!(i.buf, "abcd\n\n\nghijk");
+}
+
+#[test]
+fn input_cursor_layout_wraps() {
+    let mut i = inp("abcdef\nxy");
+    let (rows, pos) = i.layout(4);
+    assert_eq!(rows, vec!["abcd", "ef", "xy"]);
+    assert_eq!(pos, (2, 2));
+    i.cur = 4;
+    assert_eq!(i.layout(4).1, (1, 0));
+    i.cur = 6;
+    assert_eq!(i.layout(4).1, (1, 2));
+    let i = inp("abcd");
+    assert_eq!(i.layout(4).1, (1, 0));
+}
+use ratatui::backend::TestBackend;
+use ratatui::crossterm::event::KeyEventState;
+use ratatui::Terminal;
+
+fn key(s: &str) -> Vec<KeyEvent> {
+    let k = |code, m| KeyEvent { code, modifiers: m, kind: KeyEventKind::Press, state: KeyEventState::NONE };
+    let none = KeyModifiers::NONE;
+    match s {
+        "down" => vec![k(KeyCode::Down, none)],
+        "up" => vec![k(KeyCode::Up, none)],
+        "tab" => vec![k(KeyCode::Tab, none)],
+        "enter" => vec![k(KeyCode::Enter, none)],
+        "esc" => vec![k(KeyCode::Esc, none)],
+        "pgdn" => vec![k(KeyCode::PageDown, none)],
+        "ctrl]" => vec![k(KeyCode::Char(']'), KeyModifiers::CONTROL)],
+        "ctrlu" => vec![k(KeyCode::Char('u'), KeyModifiers::CONTROL)],
+        "left" => vec![k(KeyCode::Left, none)],
+        "right" => vec![k(KeyCode::Right, none)],
+        "home" => vec![k(KeyCode::Home, none)],
+        "bs" => vec![k(KeyCode::Backspace, none)],
+        _ => match s.strip_prefix("text:") {
+            Some(t) => t.replace('_', " ").chars().map(|c| k(KeyCode::Char(c), none)).collect(),
+            None => s.chars().map(|c| k(KeyCode::Char(c), none)).collect(),
+        },
+    }
+}
+
+/// Scrolling the log down stops at the end: the draw (follow mode) must not pull it back up.
+#[test]
+fn log_scroll_stops_at_end() {
+    let (lines, h) = (100usize, 20u16);
+    let draw = |scroll: u16, follow: bool| if follow { max_scroll(lines, h, true) as u16 } else { scroll };
+    let (mut scroll, mut follow) = (0u16, false);
+    for _ in 0..20 {
+        let before = scroll;
+        (scroll, follow) = scroll_step(scroll, h as i32 / 2, lines, h, true);
+        scroll = draw(scroll, follow);
+        assert!(scroll >= before, "scrolled down from {before} but ended at {scroll}");
+    }
+    assert_eq!(scroll, 80, "last line at the bottom of the pane");
+    assert!(follow, "at the bottom: follow new entries");
+    (scroll, follow) = scroll_step(scroll, -3, lines, h, true);
+    assert_eq!((draw(scroll, follow), follow), (77, false), "scrolling up releases follow");
+    (scroll, follow) = scroll_step(scroll, 3, lines, h, true);
+    assert_eq!((draw(scroll, follow), follow), (80, true), "back at the bottom: follow again");
+    // the wheel (3 lines) reaches the same end
+    let (s, f) = scroll_step(78, 3, lines, h, true);
+    assert_eq!((s, f), (80, true));
+}
+
+#[test]
+fn short_log_stays_at_top() {
+    assert_eq!(scroll_step(0, 10, 5, 20, true), (0, true));
+    assert_eq!(scroll_step(0, -3, 5, 20, true), (0, false));
+}
+
+/// A long question wraps into many screen rows; scrolling the card must still reach the
+/// answers under it and the last History line (T-7).
+#[test]
+fn card_scrolls_past_wrapped_question_to_answers() {
+    let para = "Plan (details in Plan/Acceptance): a workflow gives every push to main the next version, tags the commit, builds tf, and publishes a release whose notes are the commit messages since the previous version.";
+    let mut q = format!("- [12-03 01:03 lead] {para}");
+    for i in 1..=4 {
+        q.push_str(&format!("\n\n{i}) {para}"));
+    }
+    q.push_str("\n  - [12-03 01:05 you] change; only tag\n  - [12-03 01:07 you] change release tag instead of master commit");
+    let mut hist: String = (0..5).map(|i| format!("- 12-03 01:0{i} lead: history line {i}\n")).collect();
+    hist.push_str("- 12-03 01:09 lead: the last history line");
+    let (w, h) = (60u16, 16u16);
+    // wrapped as if the pane were wider than it is, so the Paragraph wraps them again
+    let mut lines = vec![heading("Questions")];
+    lines.extend(entry_lines(&q, 200, true));
+    lines.push(heading("History"));
+    lines.extend(entry_lines(&hist, 200, false));
+    let unwrapped = lines.len();
+    let p = card_paragraph(lines);
+    let max = max_scroll(card_rows(&p, w), h, false);
+    assert!(max > max_scroll(unwrapped, h, false), "the question wraps: more rows than lines");
+    let screen = |scroll: usize| {
+        let area = Rect::new(0, 0, w, h);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(p.clone().scroll((scroll as u16, 0)), area, &mut buf);
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+    assert!((0..=max).any(|s| screen(s).contains("only tag")), "first answer reachable");
+    assert!((0..=max).any(|s| screen(s).contains("instead of master")), "second answer reachable");
+    assert!(screen(max).contains("the last history line"), "end of the card reachable");
+}
+
+fn plain(lines: &[Line]) -> Vec<String> {
+    lines.iter().map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>()).collect()
+}
+
+/// T-4's two rounds, as the card stores them (T-8).
+const T4_QUESTIONS: &str = "- [12-03 01:05 lead] Plan: rewrite history.
+Questions:
+1) Save a copy first?
+Reply 'ok' to approve.
+  - [12-03 01:07 you] 1. ok; keep copy
+2. ok; it is np
+- [12-03 01:12 lead] Something changed.
+Options:
+A) rewrite both
+  - [12-03 01:15 you] rewrite it too";
+
+#[test]
+fn questions_rounds_are_separated() {
+    let rows = plain(&entry_lines(T4_QUESTIONS, 60, true));
+    let rules: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| r.trim_start().starts_with('─')).map(|(i, _)| i).collect();
+    assert_eq!(rules.len(), 1, "one rule between two rounds, none before the first: {rows:#?}");
+    assert!(rows[rules[0] - 1].contains("2. ok; it is np"), "the rule ends round 1: {rows:#?}");
+    assert!(rows[rules[0] + 1].contains("01:12 lead"), "round 2 starts after it: {rows:#?}");
+    assert!(rows.iter().all(|r| r.chars().count() <= 60), "the rule fits the pane");
+    // Decisions/History get no rules
+    let hist = plain(&entry_lines("- 12-03 01:20 main: created\n- 12-03 01:38 you: Backlog → ToDo", 60, false));
+    assert_eq!(hist.len(), 2);
+}
+
+#[test]
+fn continuation_lines_sit_under_their_entry() {
+    let rows = plain(&entry_lines(T4_QUESTIONS, 60, true));
+    let col = |needle: &str| {
+        let r = rows.iter().find(|r| r.contains(needle)).unwrap_or_else(|| panic!("{needle} missing: {rows:#?}"));
+        r.find(needle).map(|b| r[..b].chars().count()).unwrap()
+    };
+    // the lead's question: "  01:05 lead   Plan…", the lines after it start under "Plan"
+    assert_eq!(col("Plan: rewrite"), 15);
+    for l in ["Questions:", "1) Save a copy", "Reply 'ok'", "Options:", "A) rewrite both"] {
+        assert_eq!(col(l), 15, "{l}");
+    }
+    // the answer: "    ↳ 01:07 you    1. ok…", its second line under "1."
+    assert_eq!(col("1. ok; keep copy"), 19);
+    assert_eq!(col("2. ok; it is np"), 19, "a multi-line answer keeps its shape");
+    assert_eq!(col("rewrite it too"), 19);
+}
+
+#[test]
+fn long_entries_wrap_under_their_text() {
+    let long = "word ".repeat(40);
+    for (s, rounds) in [(format!("- [12-03 01:05 lead] {long}"), true), (format!("- 12-03 01:05 lead: {long}"), false)] {
+        let rows = plain(&entry_lines(&s, 50, rounds));
+        assert!(rows.len() > 3, "wraps: {rows:#?}");
+        assert!(rows.iter().all(|r| r.chars().count() <= 50), "fits the pane: {rows:#?}");
+        assert!(rows[1..].iter().all(|r| r.starts_with(&" ".repeat(15)) && !r[15..].starts_with(' ')), "hanging indent: {rows:#?}");
+    }
+    // a checklist line inside a question is its text, not a new round
+    let rows = plain(&entry_lines("- [12-03 01:05 lead] Pick:\n- [ ] one\n  - [12-03 01:07 you] one", 50, true));
+    assert!(rows.iter().all(|r| !r.contains('─')), "{rows:#?}");
+    assert_eq!(rows[1], format!("{}- [ ] one", " ".repeat(15)));
+    // not an entry: plain text keeps the old 2-space margin
+    assert_eq!(plain(&entry_lines("just text", 50, false)), vec!["  just text"]);
+}
+
+#[test]
+fn sessions_group_lists_main_first_then_extras_in_order() {
+    let rows = session_rows(&["research".to_string(), "session 2".to_string()]);
+    let text: Vec<String> = rows
+        .iter()
+        .map(|r| match r {
+            Row::Header(h) => format!("H:{h}"),
+            Row::Session(n) => format!("S:{n}"),
+            _ => "?".into(),
+        })
+        .collect();
+    assert_eq!(text, ["H:SESSIONS", "S:main", "S:research", "S:session 2"]);
+    assert_eq!(session_rows(&[]).len(), 2, "main is always there");
+}
+
+fn test_project(name: &str, front: &str) -> Project {
+    let card = Card::parse(std::path::PathBuf::from("PROJECT.md"), &format!("---\nname: {name}\n{front}---\n")).unwrap();
+    Project { name: name.into(), dir: std::path::PathBuf::new(), path: None, card }
+}
+
+#[test]
+fn max_leads_help_says_in_place_runs_one() {
+    assert!(max_leads_help(&test_project("a", "max_leads: 3\n")).contains("1 at a time"), "in_place by default");
+    assert!(max_leads_help(&test_project("a", "workspace: in_place\nmax_leads: 2\n")).contains("1 at a time"));
+    assert_eq!(max_leads_help(&test_project("a", "workspace: copy\nmax_leads: 2\n")), "tasks of this project worked on at the same time");
+}
+
+#[test]
+fn lead_limit_reads_max_leads_like_the_dispatcher() {
+    assert_eq!(run::lead_limit(&test_project("a", "")), 1, "in_place by default: one lead");
+    assert_eq!(run::lead_limit(&test_project("a", "max_leads: 3\n")), 1, "in_place caps max_leads");
+    assert_eq!(run::lead_limit(&test_project("a", "workspace: in_place   # in_place | copy\nmax_leads: 2\n")), 1);
+    assert_eq!(run::lead_limit(&test_project("a", "workspace: copy\n")), 1, "default 1");
+    assert_eq!(run::lead_limit(&test_project("a", "workspace: copy\nmax_leads: 3\n")), 3);
+    assert_eq!(run::lead_limit(&test_project("a", "workspace: copy\nmax_leads: 0\n")), 1, "at least 1");
+    assert_eq!(run::lead_limit(&test_project("a", "workspace: copy\nmax_leads: lots\n")), 1, "junk → 1");
+}
+
+#[test]
+fn leads_label_shows_limit_only_when_more_can_run() {
+    assert_eq!(leads_label(1, &test_project("a", "max_leads: 2\n")), "w:1");
+    assert_eq!(leads_label(0, &test_project("a", "workspace: in_place\n")), "w:0");
+    assert_eq!(leads_label(1, &test_project("a", "workspace: copy\nmax_leads: 2\n")), "w:1/2");
+}
+
+#[test]
+fn space_row_fits_and_keeps_leads_live_mark_and_count() {
+    let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let s = Space { project: test_project("taskflow", ""), waiting: 2, unseen: 1, running: 1 };
+    let l = space_line(&s, true, true, 26);
+    assert_eq!(text(&l), "● taskflow w:1 ◉         2");
+    assert_eq!(l.spans[2].style.fg, Some(Color::Green), "running leads are green");
+    let long = Space { project: test_project("a-very-long-project-name", "workspace: copy\nmax_leads: 3\n"), waiting: 12, unseen: 0, running: 0 };
+    let l = space_line(&long, false, true, 20);
+    let t = text(&l);
+    assert_eq!(t.chars().count(), 20, "fills the row exactly: {t:?}");
+    assert!(t.starts_with("  a-very") && t.contains(" w:0/3 ◉") && t.ends_with("12"), "{t:?}");
+    assert_eq!(l.spans[2].style.fg, Some(Color::DarkGray), "idle is dim");
+}
+
+fn draw_text(w: u16, h: u16, app: &mut App) -> (String, Option<ratatui::layout::Position>) {
+    let mut term = Terminal::new(TestBackend::new(w, h)).unwrap();
+    term.draw(|f| app.draw_input(f, f.area())).unwrap();
+    let buf = term.backend().buffer();
+    let text = (0..buf.area.height).map(|y| (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let cur = term.get_cursor_position().ok();
+    (text, cur)
+}
+
+#[test]
+fn tall_input_stays_inside_the_screen() {
+    let mut app = App::new(None).unwrap();
+    let long: String = (0..200).map(|i| format!("line {i}\n")).collect::<String>() + "the very end";
+    for (w, h) in [(170, 50), (60, 20), (20, 8), (10, 3), (4, 1), (1, 1)] {
+        for kind in [InputKind::Answer("T-1".into()), InputKind::Confirm("x".into(), Action::Accept)] {
+            let mut inp = Input::new(kind, "prompt".into());
+            inp.set(long.clone());
+            app.input = Some(inp);
+            let (text, cur) = draw_text(w, h, &mut app);
+            if w >= 60 && matches!(app.input.as_ref().unwrap().kind, InputKind::Answer(_)) {
+                assert!(text.contains("the very end"), "cursor row visible at {w}x{h}:\n{text}");
+                let cur = cur.expect("cursor set");
+                assert!(cur.y < h && cur.x < w);
+            }
+        }
+    }
+}
+
+#[test]
+fn popups_fit_tiny_screens() {
+    let a = Rect::new(0, 0, 20, 8);
+    for (w, h, y) in [(100, 90, 2), (3, 3, 7), (0, 0, 0), (20, 8, 5)] {
+        let r = popup_rect(a, w, h, y);
+        assert!(r.x >= a.x && r.y >= a.y && r.right() <= a.right() && r.bottom() <= a.bottom(), "{r:?}");
+    }
+    let r = popup_rect(Rect::new(0, 0, 170, 50), 100, 48, 16);
+    assert_eq!((r.y, r.height), (2, 48), "tall box moves up");
+    let r = popup_rect(Rect::new(0, 0, 170, 50), 100, 10, 16);
+    assert_eq!(r.y, 16, "box that fits stays at the 1/3 mark");
+}
+
+#[test]
+fn scrub_removes_controls() {
+    use ratatui::{buffer::Buffer, layout::Rect, text::Line, widgets::Widget};
+    let mut b = Buffer::empty(Rect::new(0, 0, 20, 1));
+    Line::raw("a\rb\x1b[31m\x08c\td").render(Rect::new(0, 0, 20, 1), &mut b);
+    super::draw::scrub(&mut b);
+    assert!(b.content.iter().all(|c| !c.symbol().chars().any(|x| x.is_control())));
+}
+
+#[test]
+fn base64_pads() {
+    assert_eq!(base64(b"hello"), "aGVsbG8=");
+    assert_eq!(base64(b"ab"), "YWI=");
+    assert_eq!(base64(b"abc"), "YWJj");
+    assert_eq!(base64("αβγδεζ".as_bytes()), "zrHOss6zzrTOtc62");
+}
+
+/// Drag over the open card: only cells inside the card are selected, the text comes from the screen.
+/// TASKFLOW_HOME=<scratch home with project calc and task T-1> cargo test card_drag_selects -- --ignored
+#[test]
+#[ignore]
+fn card_drag_selects() {
+    let mut app = App::new(Some("calc")).unwrap();
+    let mut term = Terminal::new(TestBackend::new(132, 34)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    app.on_key(key("enter").remove(0));
+    term.draw(|f| app.draw(f)).unwrap();
+    let a = app.card_area;
+    assert!(a.width > 10, "card is open");
+    let ev = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+    // start outside the card: nothing
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 0, a.y));
+    assert!(app.card_sel.is_none());
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), a.x, a.y));
+    app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 500, 500));
+    term.draw(|f| app.draw(f)).unwrap();
+    let (_, end) = app.card_sel.unwrap();
+    assert_eq!(end, (a.right() - 1, a.bottom() - 1), "clamped to the card");
+    assert!(app.card_sel_text.split('\n').count() as u16 == a.height, "{}", app.card_sel_text);
+    assert!(app.card_sel_text.lines().all(|l| l.chars().count() <= a.width as usize));
+    println!("{}", app.card_sel_text);
+}
+
+#[test]
+fn session_history_scrolls_deeper_than_one_screen() {
+    let mut p = vt100::Parser::new(5, 20, session::SCROLLBACK);
+    for i in 0..100 {
+        p.process(format!("line {i}\r\n").as_bytes());
+    }
+    scroll_history(&mut p, 50);
+    assert_eq!(p.screen().scrollback(), 50);
+    assert!(p.screen().contents().contains("line 4"), "{}", p.screen().contents());
+    scroll_history(&mut p, 1000);
+    assert!(p.screen().contents().starts_with("line 0"));
+    scroll_history(&mut p, -3);
+    scroll_history(&mut p, i32::MIN);
+    assert_eq!(p.screen().scrollback(), 0);
+    // the alternate screen has no history to scroll
+    p.process(b"\x1b[?1049h");
+    scroll_history(&mut p, 5);
+    assert_eq!(p.screen().scrollback(), 0);
+}
+
+#[test]
+fn wheel_report_for_claude() {
+    assert_eq!(wheel_bytes(true, 3, 4, vt100::MouseProtocolEncoding::Sgr), b"\x1b[<64;3;4M");
+    assert_eq!(wheel_bytes(false, 3, 4, vt100::MouseProtocolEncoding::Default), vec![27, b'[', b'M', 97, 35, 36]);
+}
+
+#[test]
+fn card_keeps_half_screen_overscroll() {
+    assert_eq!(max_scroll(100, 20, false), 90);
+    assert_eq!(scroll_step(85, 10, 100, 20, false).0, 90);
+    assert_eq!(max_scroll(100, 20, true), 80);
+}
+
+#[test]
+#[ignore]
+/// TASKFLOW_HOME=<scratch home with project calc and task T-7> cargo test beep_on_new_attention -- --ignored
+fn beep_on_new_attention() {
+    std::env::set_var("TF_NO_SOUND", "1");
+    let mut app = App::new(Some("calc")).unwrap();
+    app.refresh();
+    assert_eq!(app.beeps, 0, "nothing new yet");
+    let before = app.spaces[app.cur].unseen;
+    let mut t = Tracker::load(app.spaces[app.cur].project.clone()).unwrap();
+    ops::change_status(&mut t, "T-7", "todo", "you", None, false).unwrap();
+    ops::change_status(&mut t, "T-7", "in_progress", "tf", None, false).unwrap();
+    ops::change_status(&mut t, "T-7", "needs_input", "lead", Some("question"), false).unwrap();
+    app.refresh();
+    assert_eq!(app.beeps, 1);
+    assert_eq!(app.spaces[app.cur].unseen, before + 1);
+    app.refresh();
+    assert_eq!(app.beeps, 1, "no second beep for the same thing");
+    app.sel = Some("T-7".into());
+    app.mark_seen();
+    assert_eq!(app.spaces[app.cur].unseen, before);
+}
+
+/// Manual visual check, prints the screen after the keys:
+/// TASKFLOW_HOME=… TF_NO_SOUND=1 TF_SNAP_KEYS="down l" cargo test snapshot -- --ignored --nocapture
+#[test]
+#[ignore]
+fn snapshot() {
+    let keys = std::env::var("TF_SNAP_KEYS").unwrap_or_default();
+    let project = std::env::var("TF_SNAP_PROJECT").ok();
+    let mut app = App::new(project.as_deref()).unwrap();
+    let mut term = Terminal::new(TestBackend::new(std::env::var("TF_SNAP_W").ok().and_then(|v| v.parse().ok()).unwrap_or(132), 34)).unwrap();
+    for k in keys.split_whitespace() {
+        app.pump_session();
+        term.draw(|f| app.draw(f)).unwrap();
+        if let Some(secs) = k.strip_prefix("wait:") {
+            std::thread::sleep(Duration::from_secs_f64(secs.parse().unwrap()));
+            continue;
+        }
+        // click:x,y (left button) or wheel:x,y,±1
+        if let Some(xy) = k.strip_prefix("click:").or_else(|| k.strip_prefix("wheel:")) {
+            let v: Vec<i32> = xy.split(',').map(|n| n.parse().unwrap()).collect();
+            let kind = if k.starts_with("click:") {
+                MouseEventKind::Down(MouseButton::Left)
+            } else if v[2] > 0 {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            };
+            app.on_mouse(MouseEvent { kind, column: v[0] as u16, row: v[1] as u16, modifiers: KeyModifiers::NONE });
+            continue;
+        }
+        for e in key(k) {
+            app.on_key(e);
+        }
+    }
+    app.pump_session();
+    term.draw(|f| app.draw(f)).unwrap();
+    let buf = term.backend().buffer();
+    for y in 0..buf.area.height {
+        let line: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol().to_string()).collect();
+        println!("{}", line.trim_end());
+    }
+}
+
+#[test]
+fn review_banner_without_outcome_says_so() {
+    let text = "---\nid: T-1\ntitle: \"t\"\nstatus: review\noutcome:\n---\n\n## History\n";
+    let c = Card::parse(std::path::PathBuf::from("T-1.md"), text).unwrap();
+    let (_, lines) = attention_banner(&c).unwrap();
+    let all: String = lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n");
+    assert!(all.contains("no outcome") && all.contains("accept → Done") && all.contains("accept → Failed"), "{all}");
+}
+
+fn click(app: &mut App, x: u16, y: u16) {
+    app.on_mouse(MouseEvent { kind: MouseEventKind::Down(MouseButton::Left), column: x, row: y, modifiers: KeyModifiers::NONE });
+}
+
+/// An app with a SESSIONS group (main, research, a very long name) and two tasks above it,
+/// the left list at (0,0) 38 wide.
+fn app_with_sessions() -> App {
+    let mut app = App::new(None).unwrap();
+    let long = "an-extremely-long-session-name-that-cannot-fit".to_string();
+    app.rows = vec![Row::Task("T-1".into()), Row::Task("T-2".into())];
+    app.rows.extend(session_rows(&["research".to_string(), long]));
+    app.tasks_area = Rect::new(0, 0, 38, 20);
+    app.list = ListState::default();
+    app.spaces = vec![Space { project: test_project("p", ""), waiting: 0, unseen: 0, running: 0 }];
+    app.cur = 0;
+    app.sel = Some("T-1".into());
+    app.sel_sess = None;
+    app.input = None;
+    app.picker = None;
+    app.settings = None;
+    app.live.clear();
+    app
+}
+
+// list row i is on screen row i + 1 (border); inner columns start at x = 1, 36 cells wide
+const W: usize = 36;
+
+#[test]
+fn session_button_hit_testing() {
+    let header = Row::Header(SESSIONS_HEADER.into());
+    let extra = Row::Session("research".into());
+    let main = Row::Session(session::MAIN.into());
+    assert_eq!(session_button(&header, W, W - 1), Some(SessBtn::Add));
+    assert_eq!(session_button(&header, W, W - 3), Some(SessBtn::Add));
+    assert_eq!(session_button(&header, W, 2), None);
+    assert_eq!(session_button(&Row::Header("TODO".into()), W, W - 1), None);
+    assert_eq!(session_button(&extra, W, W - 1), Some(SessBtn::Close));
+    assert_eq!(session_button(&extra, W, W - 2), Some(SessBtn::Close));
+    assert_eq!(session_button(&extra, W, W - 3), Some(SessBtn::Rename));
+    assert_eq!(session_button(&extra, W, W - 5), Some(SessBtn::Rename));
+    assert_eq!(session_button(&extra, W, W - 6), None);
+    assert_eq!(session_button(&extra, W, 3), None, "the name is a plain click");
+    for c in 0..W {
+        let want = if (W - 9..=W - 7).contains(&c) {
+            Some(SessBtn::Restart)
+        } else if (W - 12..=W - 10).contains(&c) {
+            Some(SessBtn::Copy)
+        } else {
+            None
+        };
+        assert_eq!(session_button(&main, W, c), want, "main has only ⧉ ↻");
+    }
+}
+
+#[test]
+fn session_rows_keep_buttons_and_truncate_names() {
+    let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let h = text(&sessions_header_line(W));
+    assert!(h.starts_with("SESSIONS") && h.ends_with("[+]") && h.chars().count() == W, "{h:?}");
+    let m = text(&session_line("main", W, false, true));
+    assert!(!m.contains('✎') && !m.contains('✕'), "{m:?}");
+    let r = text(&session_line("research", W, true, false));
+    assert_eq!(r.chars().count(), W, "{r:?}");
+    assert!(r.starts_with("●") && r.contains("research") && r.trim_end().ends_with('✕') && r.contains('✎'), "{r:?}");
+    let long = text(&session_line("an-extremely-long-session-name-that-cannot-fit", W, false, false));
+    assert_eq!(long.chars().count(), W, "{long:?}");
+    assert!(long.contains('…') && long.contains('✎') && long.trim_end().ends_with('✕'), "{long:?}");
+    // the button columns match what hit-testing says
+    let cells: Vec<char> = long.chars().collect();
+    let row = Row::Session("x".into());
+    assert_eq!(cells[W - 1 - 1], '✕');
+    assert_eq!(session_button(&row, W, W - 2), Some(SessBtn::Close));
+    assert_eq!(cells[W - 5], '✎');
+    assert_eq!(session_button(&row, W, W - 5), Some(SessBtn::Rename));
+    assert_eq!(cells[W - 8], '↻');
+    assert_eq!(session_button(&row, W, W - 8), Some(SessBtn::Restart));
+    assert_eq!(cells[W - 11], '⧉');
+    assert_eq!(session_button(&row, W, W - 11), Some(SessBtn::Copy));
+    let main_line = text(&session_line("main", W, false, true));
+    assert_eq!(main_line.chars().nth(W - 8), Some('↻'), "{main_line:?}");
+    // even a tiny pane doesn't panic
+    for w in 0..12 {
+        let _ = session_line("research", w, false, false);
+        let _ = sessions_header_line(w);
+    }
+}
+
+#[test]
+fn header_button_click_opens_the_new_session_prompt() {
+    let mut app = app_with_sessions();
+    let header_y = 1 + 2; // after the two tasks
+    click(&mut app, 1 + (W - 2) as u16, header_y);
+    assert!(matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::NewSession)));
+    // elsewhere on the header: nothing
+    app.input = None;
+    click(&mut app, 3, header_y);
+    assert!(app.input.is_none());
+}
+
+fn conv(id: &str, title: &str) -> session::Conversation {
+    session::Conversation { id: id.into(), title: title.into(), mtime: 0 }
+}
+
+const ID1: &str = "11111111-1111-4111-8111-111111111111";
+const ID2: &str = "22222222-2222-4222-8222-222222222222";
+
+#[test]
+fn pick_step_navigates_and_returns_the_chosen_id() {
+    let mut app = app_with_sessions();
+    app.open_pick(Some("work".into()), vec![conv(ID1, "first"), conv(ID2, "second")]);
+    for k in ["down", "down", "down", "up"] {
+        for e in key(k) {
+            app.on_key(e);
+        }
+    }
+    let Some(InputKind::Pick(st)) = app.input.as_ref().map(|i| &i.kind) else { panic!("pick step") };
+    assert_eq!(st.sel, Some(0), "down x3 stops at the last, up goes one back");
+    for e in key("up") {
+        app.on_key(e);
+    }
+    let Some(InputKind::Pick(st)) = app.input.as_ref().map(|i| &i.kind) else { panic!() };
+    assert_eq!(st.sel, None, "up from the first: the new-conversation entry");
+}
+
+#[test]
+fn name_step_leads_to_the_pick_step() {
+    let mut app = app_with_sessions();
+    app.open_input(InputKind::NewSession, "New session".into());
+    for e in key("text:ab").into_iter().chain(key("enter")) {
+        app.on_key(e);
+    }
+    let inp = app.input.as_ref().expect("second step");
+    assert!(matches!(&inp.kind, InputKind::Pick(st) if st.new_name.as_deref() == Some("ab")));
+}
+
+#[test]
+fn pick_enter_with_a_bad_id_flashes_an_error_and_esc_skips() {
+    let mut app = app_with_sessions();
+    app.open_pick(Some("x".into()), vec![]);
+    for e in key("text:nope").into_iter().chain(key("enter")) {
+        app.on_key(e);
+    }
+    assert!(app.input.is_none());
+    let (m, err, _) = app.msg.clone().expect("error flash");
+    assert!(err, "{m}");
+}
+
+#[test]
+fn adopt_pick_leads_to_a_confirmation_about_main_old() {
+    let mut app = app_with_sessions();
+    app.sel_sess = Some(session::MAIN.into());
+    app.open_pick(None, vec![conv(ID1, "first")]);
+    for e in key("down").into_iter().chain(key("enter")) {
+        app.on_key(e);
+    }
+    let inp = app.input.as_ref().expect("confirmation");
+    assert!(matches!(&inp.kind, InputKind::Confirm(id, Action::AdoptMain) if id == ID1));
+    assert!(inp.prompt.contains("main (old)"), "{}", inp.prompt);
+    // esc in the adopt pick cancels, nothing follows
+    app.input = None;
+    app.open_pick(None, vec![conv(ID1, "first")]);
+    for e in key("esc") {
+        app.on_key(e);
+    }
+    assert!(app.input.is_none());
+    // enter with nothing picked: nothing
+    app.open_pick(None, vec![conv(ID1, "first")]);
+    for e in key("enter") {
+        app.on_key(e);
+    }
+    assert!(app.input.is_none());
+}
+
+#[test]
+fn pick_popup_draws() {
+    let mut app = app_with_sessions();
+    app.open_pick(Some("work".into()), vec![conv(ID1, "first"), conv(ID2, "second")]);
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw_input(f, f.area())).unwrap();
+    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("first") && s.contains("second") && s.contains("(new conversation)"));
+}
+
+#[test]
+fn rename_button_opens_a_prefilled_prompt_and_close_asks_for_a_live_session() {
+    let mut app = app_with_sessions();
+    let research_y = 1 + 4;
+    click(&mut app, 1 + (W - 4) as u16, research_y);
+    let inp = app.input.as_ref().expect("rename prompt");
+    assert!(matches!(&inp.kind, InputKind::RenameSession(n) if n == "research"));
+    assert_eq!(inp.buf, "research");
+    assert_eq!(app.sel_sess.as_deref(), Some("research"), "the row got selected");
+    app.input = None;
+    app.live = vec![session::LiveSession { project: "p".into(), name: "research".into(), pid: 1, clients: 0, last_output: 1 }];
+    click(&mut app, 1 + (W - 1) as u16, research_y);
+    let inp = app.input.as_ref().expect("confirmation");
+    assert!(matches!(&inp.kind, InputKind::Confirm(n, Action::CloseSession) if n == "research"), "{:?}", inp.prompt);
+    // main: no buttons; a click on its right edge just opens it (nothing to confirm)
+    app.input = None;
+    click(&mut app, 1 + (W - 1) as u16, 1 + 3);
+    assert!(app.input.is_none());
+}
+
+#[test]
+fn prompt_keys_go_to_the_prompt_not_to_claude_and_esc_returns_to_the_session() {
+    let mut app = app_with_sessions();
+    app.view = View::Session;
+    click(&mut app, 1 + (W - 2) as u16, 1 + 2);
+    assert!(app.input.is_some());
+    for e in key("N").into_iter().chain(key("a")) {
+        app.on_key(e);
+    }
+    assert_eq!(app.input.as_ref().unwrap().buf, "Na", "typed into the prompt");
+    for e in key("esc") {
+        app.on_key(e);
+    }
+    assert!(app.input.is_none());
+    assert_eq!(app.view, View::Session, "focus is back on the session");
+    app.on_paste("x");
+}
+
+#[test]
+fn task_click_leaves_the_session_view() {
+    let mut app = app_with_sessions();
+    app.view = View::Session;
+    click(&mut app, 5, 1 + 1);
+    assert_eq!(app.view, View::Card, "only the card is shown");
+    assert_eq!(app.sel.as_deref(), Some("T-2"));
+    assert!(app.sess.is_none());
+    // clicking the same task again keeps the card
+    click(&mut app, 5, 1 + 1);
+    assert_eq!(app.view, View::Card);
+}
+
+#[test]
+fn unseen_marker_shows_for_a_session_off_screen() {
+    let mut app = app_with_sessions();
+    app.live = vec![session::LiveSession { project: "p".into(), name: "research".into(), pid: 1, clients: 0, last_output: 10 }];
+    app.last_seen.insert(("p".into(), "research".into()), 5);
+    app.view = View::Card;
+    assert!(app.has_unseen("p", "research"));
+    assert!(session_line("research", W, app.has_unseen("p", "research"), true).spans[0].content.starts_with('●'));
+    app.mark_viewed();
+    assert!(app.has_unseen("p", "research"), "a card on screen doesn't mark it seen");
+}
+
+fn scr(rows: u16, cols: u16, data: &str) -> vt100::Parser {
+    let mut p = vt100::Parser::new(rows, cols, 100);
+    p.process(data.as_bytes());
+    p
+}
+
+#[test]
+fn screen_text_plain_wide_wrapped_and_scrolled() {
+    let p = scr(3, 10, "hello  \r\nαβγδεζ ηθι\r\n你好x");
+    let s = p.screen();
+    assert_eq!(screen_text(s, (0, 0), (9, 2)), "hello\nαβγδεζ ηθι\n你好x");
+    assert_eq!(screen_text(s, (9, 2), (0, 0)), "hello\nαβγδεζ ηθι\n你好x");
+    assert_eq!(screen_text(s, (2, 0), (3, 1)), "llo\nαβγδ");
+    assert_eq!(screen_text(s, (0, 2), (3, 2)), "你好");
+    let w = scr(2, 5, "abcdefgh");
+    assert_eq!(screen_text(w.screen(), (0, 0), (4, 1)), "abcdefgh");
+    let mut h = scr(2, 6, "one\r\ntwo\r\nthree\r\nfour");
+    h.set_scrollback(2);
+    assert_eq!(screen_text(h.screen(), (0, 0), (5, 1)), "one\ntwo");
+}
+
+#[test]
+fn session_drag_arms() {
+    let mut app = App::new(None).unwrap();
+    app.view = View::Session;
+    app.sess_area = Rect::new(10, 5, 20, 8);
+    app.screen.process(b"hello world");
+    let ev = |kind, column, row, modifiers| MouseEvent { kind, column, row, modifiers };
+    let n = KeyModifiers::NONE;
+    // a plain click selects nothing
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 12, 6, n));
+    app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), 12, 6, n));
+    assert!(app.sess_sel.is_none());
+    // outside the pane: nothing starts
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 5, 6, n));
+    assert!(app.sess_sel.is_none());
+    // a drag past the pane is clamped to it
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 10, 5, n));
+    app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), 200, 90, n));
+    assert_eq!(app.sess_sel.map(|s| (s.0, s.1)), Some(((0, 0), (19, 7))));
+    // a key to claude clears it
+    app.sess_sel_text = "x".into();
+    app.on_key(KeyEvent::new(KeyCode::Char('a'), n));
+    assert!(app.sess_sel.is_none() && app.sess_sel_text.is_empty());
+    // claude with mouse reporting: a plain drag still selects (tf never forwards drags)
+    app.screen.process(b"\x1b[?1002h\x1b[?1006h");
+    app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 11, 6, n));
+    assert!(app.sess_sel.is_some());
+}
+
+#[test]
+fn list_offset_reaches_headers_above_the_selection() {
+    // ToDo header, 1 task, CLOSED toggle, 30 closed tasks
+    let mut rows = vec![Row::Header("TODO".into()), Row::Task("T-1".into()), Row::Toggle("c", "CLOSED".into())];
+    rows.extend((2..32).map(|i| Row::Task(format!("T-{i}"))));
+    let h = 8;
+    // selection near the bottom: scrolled down, selection visible
+    let off = list_offset(&rows, Some(30), 0, h);
+    assert_eq!(off, 30 + 1 - h);
+    // moving up one row at a time never loses the selection, and the CLOSED header shows up
+    let mut off = off;
+    for sel in (3..=30).rev() {
+        off = list_offset(&rows, Some(sel), off, h);
+        assert!(off <= sel && sel < off + h);
+    }
+    assert_eq!(off, 2, "CLOSED header is the top row at the first closed task");
+    // the first task: the very top (ToDo header)
+    assert_eq!(list_offset(&rows, Some(1), off, h), 0);
+    // a short list never scrolls
+    assert_eq!(list_offset(&rows[..3], Some(1), 0, h), 0);
+}
+
+fn counts(pairs: &[(&str, &str, u64)]) -> BTreeMap<String, BTreeMap<String, u64>> {
+    let mut m: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    for (r, t, n) in pairs {
+        m.entry(r.to_string()).or_default().insert(t.to_string(), *n);
+    }
+    m
+}
+
+/// An app whose only project keeps its PROJECT.md in a temp dir, with the tools screen open on
+/// tools Bash / WebFetch / WebSearch (+ skills): Bash called by the worker, WebSearch requested.
+fn app_with_tools(tag: &str) -> (App, std::path::PathBuf) {
+    let dir = std::env::temp_dir().join(format!("tf-tools-ui-{tag}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("PROJECT.md");
+    let text = "---\nname: p\nworker_tools_off:\nlead_tools_off:\nreviewer_tools_off:\nlead_skills: on\nworker_skills: on\nreviewer_skills: on\n---\n";
+    std::fs::write(&path, text).unwrap();
+    let mut app = app_with_sessions();
+    let card = Card::parse(path.clone(), text).unwrap();
+    app.spaces = vec![Space { project: Project { name: "p".into(), dir: dir.clone(), path: None, card }, waiting: 0, unseen: 0, running: 0 }];
+    app.settings = Some(0);
+    app.tools = Some(ToolsView {
+        row: 0,
+        col: 0,
+        items: vec!["Bash".into(), "WebFetch".into(), "WebSearch".into()],
+        skills_known: 5,
+        calls: counts(&[("tf-worker", "Bash", 3)]),
+        req: counts(&[("lead", "WebSearch", 2)]),
+        have_stats: true,
+    });
+    (app, path)
+}
+
+fn tpress(app: &mut App, s: &str) {
+    for k in key(s) {
+        app.on_key(k);
+    }
+}
+
+fn text_of(t: &Terminal<TestBackend>) -> String {
+    t.backend().buffer().content().iter().map(|c| c.symbol()).collect()
+}
+
+#[test]
+fn tools_screen_renders_rows_columns_and_notes() {
+    let (app, _) = app_with_tools("draw");
+    let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    t.draw(|f| app.draw_tools(f, f.area())).unwrap();
+    let s = text_of(&t);
+    for want in ["lead", "worker", "reviewer", "Built-in", "WebFetch", "skills (all)", "5 known", "Bash", "(3)", "?2", "~6.8k", "~4.7k", "prompt"] {
+        assert!(s.contains(want), "missing {want:?} in {s}");
+    }
+}
+
+#[test]
+fn tools_space_toggles_and_persists_to_project_md() {
+    let (mut app, path) = app_with_tools("toggle");
+    tpress(&mut app, "down"); // WebFetch
+    tpress(&mut app, "right"); // worker
+    tpress(&mut app, "text:_");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("worker_tools_off: WebFetch"), "{text}");
+    assert!(text.contains("lead_tools_off:\n"), "{text}");
+    tpress(&mut app, "text:_");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("worker_tools_off:\n"));
+    // skills row, reviewer column: all-or-nothing, one key
+    tpress(&mut app, "down");
+    tpress(&mut app, "down");
+    tpress(&mut app, "right");
+    tpress(&mut app, "text:_");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("reviewer_skills: off"));
+    // the lead's essential tool refuses to go off
+    app.tools.as_mut().unwrap().row = 0;
+    app.tools.as_mut().unwrap().col = 0;
+    tpress(&mut app, "text:_");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("lead_tools_off:\n"));
+    // esc goes back to settings, not out of them
+    tpress(&mut app, "esc");
+    assert!(app.tools.is_none() && app.settings.is_some());
+}
+
+#[test]
+fn tools_u_asks_then_turns_off_unused_except_essentials() {
+    let (mut app, path) = app_with_tools("unused");
+    tpress(&mut app, "u");
+    assert!(matches!(&app.input.as_ref().expect("confirm").kind, InputKind::Confirm(_, Action::ToolsUnused)));
+    tpress(&mut app, "n");
+    assert!(app.input.is_none());
+    assert!(std::fs::read_to_string(&path).unwrap().contains("worker_tools_off:\n"), "no confirm, no change");
+    tpress(&mut app, "u");
+    tpress(&mut app, "y");
+    let text = std::fs::read_to_string(&path).unwrap();
+    // Bash was called, WebSearch requested: both stay; WebFetch and skills had nothing
+    assert!(text.contains("worker_tools_off: WebFetch\n"), "{text}");
+    assert!(text.contains("reviewer_tools_off: WebFetch\n"), "{text}");
+    assert!(text.contains("lead_tools_off: WebFetch\n"), "{text}");
+    assert!(text.contains("lead_skills: off") && text.contains("worker_skills: off"), "{text}");
+}
+
+#[test]
+fn tools_unused_never_picks_the_lead_essentials() {
+    let (app, _) = app_with_tools("prot");
+    let mut v = app.tools.unwrap();
+    v.calls.clear();
+    v.req.clear();
+    let cells = unused_cells(&v);
+    assert!(!cells.contains(&(0, 0)), "lead Bash is protected");
+    assert!(cells.contains(&(1, 0)) && cells.contains(&(2, 0)), "worker and reviewer may lose Bash");
+}
+
+#[test]
+fn settings_auto_rows_live_in_their_own_tab() {
+    let (mut app, path) = app_with_tools("autotab");
+    app.tools = None;
+    let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    // general tab: no auto_* rows, even with auto on
+    t.draw(|f| app.draw_settings(f, f.area())).unwrap();
+    let s = text_of(&t);
+    assert!(s.contains("General") && s.contains("Auto model") && s.contains("Tools") && !s.contains("auto_low"), "{s}");
+    // off: the tab only says so; space turns it on
+    tpress(&mut app, "tab");
+    assert_eq!(app.settings_tab, 1);
+    t.draw(|f| app.draw_settings(f, f.area())).unwrap();
+    assert!(text_of(&t).contains("turn it on in General"));
+    tpress(&mut app, "text:_");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("lead_model_auto: on"));
+    // matrix: 4 rows, cycle high / model
+    t.draw(|f| app.draw_settings(f, f.area())).unwrap();
+    let s = text_of(&t);
+    for want in ["not rated", "low", "medium", "high", "lead model", "lead effort"] {
+        assert!(s.contains(want), "missing {want:?}");
+    }
+    tpress(&mut app, "up"); // high
+    tpress(&mut app, "text:_");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("auto_high_model: default") || text.contains("auto_high_model: haiku"), "{text}");
+    tpress(&mut app, "esc");
+    assert_eq!((app.settings_tab, app.settings.is_some()), (0, true));
+    // click on the Auto model tab
+    t.draw(|f| app.draw_settings(f, f.area())).unwrap();
+    let r = app.settings_rect.get();
+    let (a, _) = tab_ranges()[1];
+    app.settings_click(r.x + 1 + a + 1, r.y + 1);
+    assert_eq!(app.settings_tab, 1);
+}
+
+#[test]
+fn form_saves_edits_and_creates_a_task() {
+    // saving reloads every project from $TASKFLOW_HOME: point it at a scratch home, never the real one
+    let home = std::env::temp_dir().join(format!("tf-form-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("TASKFLOW_HOME", &home);
+    let dir = home.join("projects/x");
+    std::fs::create_dir_all(dir.join("tasks")).unwrap();
+    std::fs::write(dir.join("tasks/T-1.md"), "---\nid: T-1\ntitle: \"old\"\nstatus: todo\n---\n\n## Description\nbody\n\n## History\n").unwrap();
+    let text = "---\nname: x\nlead_model: sonnet\nbrowser: off\n---\n";
+    let card = Card::parse(dir.join("PROJECT.md"), text).unwrap();
+    let project = Project { name: "x".into(), dir: dir.clone(), path: None, card };
+    let mut app = app_with_sessions();
+    app.tracker = Some(Tracker::load(project.clone()).unwrap());
+    let mine = project.clone();
+    app.spaces = vec![Space { project, waiting: 0, unseen: 0, running: 0 }];
+    app.open_editor("T-1");
+    let f = app.form.as_ref().expect("form opens");
+    assert_eq!((f.title.as_str(), f.model.as_str(), f.desc.buf.as_str()), ("old", "sonnet", "body"));
+    tpress(&mut app, "down");
+    tpress(&mut app, "down");
+    tpress(&mut app, "down");
+    tpress(&mut app, "right");
+    tpress(&mut app, "right"); // browser → chrome
+    app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    assert!(app.form.is_none());
+    let t = Tracker::load(mine.clone()).unwrap();
+    assert_eq!(t.get("T-1").unwrap().front.get("browser").as_deref(), Some("chrome"));
+    assert_eq!(t.get("T-1").unwrap().title(), "old");
+    // new task: the title field is open first
+    app.spaces = vec![Space { project: mine.clone(), waiting: 0, unseen: 0, running: 0 }];
+    app.cur = 0;
+    app.open_new_task();
+    assert!(app.form.as_ref().unwrap().text.is_some());
+    for c in "New one".chars() {
+        app.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+    }
+    tpress(&mut app, "enter");
+    for _ in 0..3 {
+        tpress(&mut app, "down");
+    }
+    tpress(&mut app, "right");
+    tpress(&mut app, "right");
+    app.on_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+    let t = Tracker::load(mine.clone()).unwrap();
+    let c = t.get("T-2").expect("created");
+    assert_eq!((c.title().as_str(), c.status().as_str(), c.front.get("browser").as_deref()), ("New one", "backlog", Some("chrome")));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn terminal_rows_buttons_and_lines() {
+    let rows = terminal_rows(&["terminal 1".to_string()]);
+    assert_eq!(rows.len(), 2);
+    assert!(matches!(&rows[0], Row::Header(h) if h == TERMINALS_HEADER));
+    assert!(matches!(&rows[1], Row::Terminal(n) if n == "terminal 1"));
+    assert_eq!(terminal_rows(&[]).len(), 1, "the header with [+] stays");
+    let header = &rows[0];
+    assert_eq!(session_button(header, W, W - 1), Some(SessBtn::AddTerm));
+    assert_eq!(session_button(header, W, 2), None);
+    let t = &rows[1];
+    assert_eq!(session_button(t, W, W - 1), Some(SessBtn::Close));
+    assert_eq!(session_button(t, W, W - 3), Some(SessBtn::Rename));
+    assert_eq!(session_button(t, W, W - 7), Some(SessBtn::Restart));
+    assert_eq!(session_button(t, W, W - 10), None, "no copy button on a terminal");
+    assert_eq!(session_button(t, W, 3), None);
+    let text = |l: Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+    let head = text(terminals_header_line(W));
+    assert!(head.starts_with("TERMINALS") && head.ends_with("[+]") && head.chars().count() == W);
+    let live = text(terminal_line("terminal 1", W, true));
+    assert!(live.contains('◉') && live.contains('↻') && live.contains('✎') && live.contains('✕'));
+    assert_eq!(live.chars().count(), W);
+    let ended = text(terminal_line("terminal 1", W, false));
+    assert!(ended.contains("(ended)") && !ended.contains('◉'));
+    assert_eq!(ended.chars().count(), W);
+}
+
+#[test]
+fn author_line_is_first_and_meta_has_no_author() {
+    let dir = std::env::temp_dir().join(format!("tf-author-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tasks")).unwrap();
+    std::fs::write(dir.join("tasks/T-1.md"), "---\nid: T-1\ntitle: \"a\"\nstatus: todo\ncreated_by: \"p/s2 · claude 450f8b00-1111 · via T-9\"\n---\n\n## History\n").unwrap();
+    std::fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"b\"\nstatus: todo\n---\n\n## History\n").unwrap();
+    let card = Card::parse(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+    let t = Tracker::load(Project { name: "x".into(), dir: dir.clone(), path: None, card }).unwrap();
+    let text = |l: &Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
+    let lines = card_lines(&t, t.get("T-1").unwrap(), 80);
+    assert_eq!(text(&lines[0]), "by p/s2 (claude 450f8b00) via T-9");
+    assert!(!text(&lines[1]).contains("by p/s2"), "meta line: {}", text(&lines[1]));
+    let old = card_lines(&t, t.get("T-2").unwrap(), 80);
+    assert!(!text(&old[0]).starts_with("by "));
+}
+
+#[test]
+fn banner_click_asks_and_only_y_restarts() {
+    let mut app = app_with_sessions();
+    // nothing old: a click on the banner row does nothing
+    app.banner_area = Rect::default();
+    app.ask_restart_tf();
+    assert!(app.input.is_none());
+    app.outdated = vec!["dispatcher"];
+    app.banner_area = Rect::new(0, 0, 80, 1);
+    for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n'), KeyCode::Char(' ')] {
+        click(&mut app, 5, 0);
+        let inp = app.input.as_ref().expect("confirm dialog");
+        assert!(matches!(inp.kind, InputKind::Confirm(_, Action::RestartTf)));
+        assert!(inp.prompt.contains("dispatcher") && !inp.prompt.contains("sessions"), "{}", inp.prompt);
+        app.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        assert!(app.input.is_none());
+        assert!(app.msg.is_none(), "{code:?} must not restart anything");
+    }
+}
+
+#[test]
+fn question_mark_opens_the_help_page_and_it_scrolls_and_closes() {
+    let mut app = app_with_sessions();
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    let text = |t: &ratatui::Terminal<ratatui::backend::TestBackend>| -> String { t.backend().buffer().content().iter().map(|c| c.symbol()).collect() };
+    t.draw(|f| app.draw(f)).unwrap();
+    assert!(text(&t).contains("? "), "footer ends with ? keys");
+    for k in key("?") {
+        app.on_key(k);
+    }
+    assert_eq!(app.help, Some(0));
+    t.draw(|f| app.draw(f)).unwrap();
+    let s = text(&t);
+    assert!(s.contains("Board") && s.contains("esc / ? / q close"), "first page");
+    for k in key("pgdn") {
+        app.on_key(k);
+    }
+    assert!(app.help.unwrap() > 0, "scrolled");
+    for k in key("?") {
+        app.on_key(k);
+    }
+    assert_eq!(app.help, None);
+}
+
+#[test]
+fn update_banner_u_opens_the_info_page_and_esc_closes_it() {
+    let mut app = app_with_sessions();
+    let key = |app: &mut App, c| app.on_key(KeyEvent::new(c, KeyModifiers::NONE));
+    // no newer release known: U does nothing
+    app.update = None;
+    key(&mut app, KeyCode::Char('U'));
+    assert!(!app.update_info);
+    app.update = Some(crate::update::Release { version: "9.9.9".into(), url: "https://example.test/r".into(), title: "T".into() });
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    assert!(app.update_area.height == 1, "banner row drawn");
+    let y = app.update_area.y;
+    click(&mut app, 5, y);
+    assert!(app.update_info, "click on the banner opens the page");
+    key(&mut app, KeyCode::Esc);
+    assert!(!app.update_info);
+    key(&mut app, KeyCode::Char('U'));
+    assert!(app.update_info);
+    key(&mut app, KeyCode::Char('q'));
+    assert!(!app.update_info);
+}
