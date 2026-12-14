@@ -394,6 +394,87 @@ fn label_of(v: &str) -> String {
     }
 }
 
+/// Why a project can't be removed right now: a task In Progress or a live lead. None = free to go.
+pub fn remove_blocker(t: &Tracker) -> Option<String> {
+    let busy: Vec<String> = t
+        .tasks()
+        .filter(|c| c.status() == "in_progress" || crate::run::running_lead(t, &c.id()).is_some())
+        .map(|c| c.id())
+        .collect();
+    (!busy.is_empty()).then(|| format!("project {} has work in progress ({}): pause or finish it first", t.project.name, busy.join(", ")))
+}
+
+/// Removes a project from tf: refuses while work is in progress, stops its sessions and terminals,
+/// then moves `projects/<name>` to `removed/<name>-<time>` (nothing is deleted, the project's own
+/// repo folder is never touched). Returns where the data went.
+pub fn remove_project(name: &str) -> Result<std::path::PathBuf> {
+    let p = tf_core::find_project(Some(name))?;
+    if let Some(why) = remove_blocker(&Tracker::load(p.clone())?) {
+        bail!("{why}");
+    }
+    crate::session::stop_project(&p.name);
+    move_project(&p, &tf_core::store::home().join("removed"))
+}
+
+/// Moves the project's tf folder into `root` as `<name>-<time>`; returns the new place.
+fn move_project(p: &tf_core::Project, root: &std::path::Path) -> Result<std::path::PathBuf> {
+    std::fs::create_dir_all(root)?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let mut dest = root.join(format!("{}-{stamp}", p.name));
+    let mut n = 1;
+    while dest.exists() {
+        n += 1;
+        dest = root.join(format!("{}-{stamp}-{n}", p.name));
+    }
+    std::fs::rename(&p.dir, &dest)?;
+    Ok(dest)
+}
+
+#[cfg(test)]
+mod remove_tests {
+    use super::*;
+    use std::fs;
+
+    fn project(tag: &str, status: &str) -> (std::path::PathBuf, tf_core::Project) {
+        let base = std::env::temp_dir().join(format!("tf-remove-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir = base.join("projects/x");
+        fs::create_dir_all(dir.join("tasks")).unwrap();
+        fs::write(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        fs::write(dir.join("tasks/T-1.md"), format!("---\nid: T-1\ntitle: \"t\"\nstatus: {status}\n---\n\n## History\n")).unwrap();
+        let repo = base.join("repo");
+        fs::create_dir_all(&repo).unwrap();
+        fs::write(repo.join("code.rs"), "fn main() {}").unwrap();
+        let card = Card::parse(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+        (base, tf_core::Project { name: "x".into(), dir, path: None, card })
+    }
+
+    #[test]
+    fn refuses_with_task_in_progress() {
+        let (base, p) = project("busy", "in_progress");
+        let msg = remove_blocker(&Tracker::load(p.clone()).unwrap()).unwrap();
+        assert!(msg.contains("T-1"), "{msg}");
+        assert!(p.dir.exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn moves_data_and_keeps_repo() {
+        let (base, p) = project("ok", "done");
+        assert!(remove_blocker(&Tracker::load(p.clone()).unwrap()).is_none());
+        let dest = move_project(&p, &base.join("removed")).unwrap();
+        assert!(!p.dir.exists());
+        assert!(dest.join("tasks/T-1.md").exists() && dest.starts_with(base.join("removed")));
+        assert!(base.join("repo/code.rs").exists());
+        // the same name can be added again, clean
+        fs::create_dir_all(&p.dir).unwrap();
+        assert!(!p.dir.join("tasks").exists());
+        let dest2 = move_project(&tf_core::Project { dir: p.dir.clone(), ..p.clone() }, &base.join("removed")).unwrap();
+        assert_ne!(dest, dest2);
+        let _ = fs::remove_dir_all(base);
+    }
+}
+
 #[cfg(test)]
 mod author_tests {
     use super::*;

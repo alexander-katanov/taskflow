@@ -43,8 +43,8 @@ impl App {
         for s in &self.spaces {
             let p = &s.project.name;
             let mut add = |name: String| {
-                if let Some(id) = session::claude_id(p, &name) {
-                    known.push(ops::KnownSession { project: p.clone(), name, id });
+                for id in session::claude_ids(p, &name) {
+                    known.push(ops::KnownSession { project: p.clone(), name: name.clone(), id });
                 }
             };
             add(session::MAIN.to_string());
@@ -397,6 +397,46 @@ impl App {
             ));
         } else {
             self.close_session(&name);
+        }
+    }
+
+    /// ✕ on a spaces row / ctrl+x: asks to remove project number `i` from tf.
+    /// `i` / the [+] in the spaces box: the folder picker of the new-project flow.
+    pub(super) fn open_project_picker(&mut self) {
+        let start = std::env::current_dir().unwrap_or_else(|_| store::expand_tilde("~"));
+        let known = self.spaces.iter().filter_map(|s| s.project.path.clone()).collect();
+        self.picker = Some(Picker::new(start, known));
+    }
+
+    pub(super) fn ask_remove_project(&mut self, i: usize) {
+        let Some(s) = self.spaces.get(i) else { return };
+        let name = s.project.name.clone();
+        if let Some(why) = Tracker::load(s.project.clone()).ok().and_then(|t| ops::remove_blocker(&t)) {
+            self.flash(why, true);
+            return;
+        }
+        let live = self.live.iter().filter(|l| l.project == name).count() + self.live_terms.iter().filter(|l| l.project == name).count();
+        let stops = if live > 0 { format!("its {live} running session(s) / terminal(s) stop, ") } else { String::new() };
+        self.input = Some(Input::new(
+            InputKind::Confirm(name.clone(), Action::RemoveProject),
+            format!("Remove project '{name}' from tf? {stops}its tasks and runs move to {}/removed/ (the repo folder is not touched) (y / esc)", store::home().display()),
+        ));
+    }
+
+    pub(super) fn remove_project(&mut self, name: &str) {
+        match ops::remove_project(name) {
+            Ok(dest) => {
+                if self.sess.as_ref().is_some_and(|a| a.project == name) {
+                    self.hide_session();
+                    self.view = View::Empty;
+                }
+                self.last_sess.remove(name);
+                self.sel = None;
+                self.sel_sess = None;
+                self.refresh();
+                self.flash(format!("project '{name}' removed; its data is in {}", dest.display()), false);
+            }
+            Err(e) => self.flash(format!("{e:#}"), true),
         }
     }
 

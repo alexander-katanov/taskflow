@@ -114,8 +114,9 @@ pub(super) const KEYS: &[Key] = &[
     key(Board, "n", "n", "new task", "file a new task (the task form: title first, created in Backlog)").bar(8),
     key(Board, "b", "b", "backlog", "show / hide the Backlog group"),
     key(Board, "d", "d", "closed", "show / hide the closed (done / failed / cancelled) tasks"),
-    key(Board, "i", "i", "new project", "add a project: pick its folder, then name it").empty(1),
+    key(Board, "i", "i", "new project", "add a project: pick its folder, then name it (also: the [+] next to 'spaces')").button(),
     key(Board, "e", "e", "settings", "project settings: models, effort, auto model, tools"),
+    key(Board, "ctrl+x", "", "remove project", "remove the current project from tf: asks first, refuses while work is in progress; its data moves to removed/ (also: ✕ on its row in the spaces box)"),
     key(Board, "D", "D", "dispatcher on/off", "turn the dispatcher on or off (the thing that starts leads); also: click its label in the spaces box").button(),
     key(Board, "c / ctrl+]", "c", "main session", "show / hide the main session (an interactive claude)"),
     key(Board, "q / ctrl+c", "q", "quit", "leave tf").empty(2),
@@ -333,7 +334,7 @@ mod tests {
         // no project: only the keys that make sense
         let none = BarState { no_project: true, ..st("") };
         let b: Vec<_> = bar(&none, 80).iter().map(|e| e.0).collect();
-        assert_eq!(b, ["i", "q / ctrl+c", "?"]);
+        assert_eq!(b, ["q / ctrl+c", "?"]);
     }
 
     #[test]

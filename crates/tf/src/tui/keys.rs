@@ -108,15 +108,12 @@ impl App {
             KeyCode::Char('N') => self.open_input(InputKind::NewSession, "New session — name (empty = auto)".into()),
             KeyCode::Char('A') if self.sel_sess.as_deref() == Some(session::MAIN) => self.open_pick(None, self.recent()),
             KeyCode::Char('T') => self.ask_new_terminal(),
+            KeyCode::Char('x') if k.modifiers.contains(KeyModifiers::CONTROL) => self.ask_remove_project(self.cur),
             KeyCode::Char('x') => self.close_selected_session(),
             KeyCode::Char('R') => self.rename_selected_session(),
             KeyCode::Char('Y') => self.copy_session_command(),
             KeyCode::Char('X') => self.restart_selected_session(),
-            KeyCode::Char('i') => {
-                let start = std::env::current_dir().unwrap_or_else(|_| store::expand_tilde("~"));
-                let known = self.spaces.iter().filter_map(|s| s.project.path.clone()).collect();
-                self.picker = Some(Picker::new(start, known));
-            }
+            KeyCode::Char('i') => self.open_project_picker(),
             KeyCode::Char('c') => self.open_session(),
             KeyCode::Char('D') => self.toggle_dispatcher(),
             KeyCode::Char('e') if self.spaces.is_empty() => self.no_project(),

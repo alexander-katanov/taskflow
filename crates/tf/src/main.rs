@@ -37,11 +37,27 @@ struct Cli {
 }
 
 #[derive(Subcommand)]
+enum ProjectCmd {
+    /// Remove a project from tf: its sessions stop and its tf data moves to $TASKFLOW_HOME/removed/ (the repo folder is untouched)
+    Remove {
+        name: String,
+        /// Don't ask
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum Cmd {
     /// Create a project: tf init <name> <path>
     Init { name: String, path: String },
     /// List projects
     Projects,
+    /// Manage projects: tf project remove <name>
+    Project {
+        #[command(subcommand)]
+        action: ProjectCmd,
+    },
     /// New task (into Backlog) or subtask (--parent)
     New {
         title: String,
@@ -308,6 +324,9 @@ enum SessionCmd {
         #[arg(long)]
         yes: bool,
     },
+    /// Called by claude's SessionStart hook: records the live conversation id (JSON on stdin)
+    #[command(hide = true)]
+    Track,
     /// Print the shell command that continues a session outside tf (extra session name; default main)
     Cmd {
         project: String,
@@ -477,6 +496,30 @@ fn run() -> Result<()> {
         Cmd::Init { name, path } => {
             let p = store::init_project(name, path)?;
             println!("project {} → {}", p.name, p.dir.join("PROJECT.md").display());
+        }
+        Cmd::Project { action: ProjectCmd::Remove { name, yes } } => {
+            use std::io::IsTerminal;
+            let p = tf_core::find_project(Some(name))?;
+            if let Some(why) = ops::remove_blocker(&Tracker::load(p.clone())?) {
+                bail!("{why}");
+            }
+            if !yes {
+                if !std::io::stdin().is_terminal() {
+                    bail!("remove stops the project's sessions and takes it off the list; pass --yes to confirm");
+                }
+                eprint!(
+                    "Remove project {}? Its sessions and terminals stop; its tasks and runs move to {}/removed/ (the repo folder is not touched). [y/N] ",
+                    p.name,
+                    store::home().display()
+                );
+                let mut answer = String::new();
+                std::io::stdin().read_line(&mut answer)?;
+                if !matches!(answer.trim(), "y" | "Y" | "yes") {
+                    bail!("not removed");
+                }
+            }
+            let dest = ops::remove_project(name)?;
+            println!("project {name} removed; its data is in {} (move it back to projects/ to restore)", dest.display());
         }
         Cmd::Projects => {
             for p in list_projects()? {
@@ -700,6 +743,11 @@ fn run() -> Result<()> {
         Cmd::Server => session::serve()?,
         Cmd::Session { action } => match action {
             SessionCmd::Ls => session::list()?,
+            SessionCmd::Track => {
+                let mut s = String::new();
+                let _ = std::io::Read::read_to_string(&mut std::io::stdin(), &mut s);
+                session::track_from_hook(&s);
+            }
             SessionCmd::Kill { project, name } => session::kill(project, name)?,
             SessionCmd::Restart { all: true, .. } => session::restart_all()?,
             SessionCmd::Restart { project: Some(p), name, .. } => session::restart(p, name.as_deref().unwrap_or(session::MAIN))?,

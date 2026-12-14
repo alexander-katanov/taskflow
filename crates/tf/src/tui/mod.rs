@@ -275,9 +275,9 @@ fn space_line(s: &Space, cur: bool, live: bool, w: usize) -> Line<'static> {
     let leads = format!(" {}", leads_label(s.running, &s.project));
     let lst = if s.running > 0 { Style::new().fg(Color::Green) } else { Style::new().fg(Color::DarkGray) };
     // the name gives way so the leads figure, the ◉ mark and the waiting count fit
-    let fixed = 2 + leads.chars().count() + live.chars().count() + 1 + count.len().max(1);
+    let fixed = 2 + leads.chars().count() + live.chars().count() + 1 + count.len().max(1) + SPACE_BTN;
     let name: String = s.project.name.chars().take(w.saturating_sub(fixed).max(1)).collect();
-    let pad = w.saturating_sub(2 + name.chars().count() + leads.chars().count() + live.chars().count() + count.len());
+    let pad = w.saturating_sub(2 + name.chars().count() + leads.chars().count() + live.chars().count() + count.len() + SPACE_BTN);
     let st = if cur { Style::new().bold() } else { Style::new() };
     let cst = if s.unseen > 0 { Style::new().fg(Color::Yellow).bold() } else { Style::new().fg(Color::Yellow) };
     Line::from(vec![
@@ -287,8 +287,12 @@ fn space_line(s: &Space, cur: bool, live: bool, w: usize) -> Line<'static> {
         Span::styled(live, Style::new().fg(Color::Green)),
         Span::raw(" ".repeat(pad)),
         Span::styled(count, cst),
+        Span::styled(" ✕ ", Style::new().fg(Color::Red)),
     ])
 }
+
+/// width of the " ✕ " remove button at the right edge of a spaces row
+const SPACE_BTN: usize = 3;
 
 /// Puts text on the system clipboard: pbcopy on macOS, else (or if that fails) the OSC 52 escape,
 /// which most modern terminals honour.

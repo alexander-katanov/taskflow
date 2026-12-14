@@ -81,6 +81,8 @@ fn session_id_file(project: &str) -> Result<PathBuf> {
 pub struct Extra {
     pub name: String,
     pub id: String,
+    /// earlier conversation ids of this session (it moved on, e.g. after /clear), oldest first
+    pub ids: Vec<String>,
 }
 
 fn extras_file(project: &str) -> Result<PathBuf> {
@@ -101,13 +103,17 @@ fn parse_extras(text: &str) -> Result<Vec<Extra>> {
     v.iter()
         .map(|e| {
             let g = |k| e.get(k).and_then(Value::as_str).map(String::from).context(format!("missing {k}"));
-            Ok(Extra { name: g("name")?, id: g("id")? })
+            let ids = e.get("ids").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(String::from).collect()).unwrap_or_default();
+            Ok(Extra { name: g("name")?, id: g("id")?, ids })
         })
         .collect()
 }
 
 fn write_extras(path: &Path, list: &[Extra]) -> Result<()> {
-    let v: Vec<Value> = list.iter().map(|e| json!({"name": e.name, "id": e.id})).collect();
+    let v: Vec<Value> = list
+        .iter()
+        .map(|e| if e.ids.is_empty() { json!({"name": e.name, "id": e.id}) } else { json!({"name": e.name, "id": e.id, "ids": e.ids}) })
+        .collect();
     store::write_atomic(path, &(serde_json::to_string_pretty(&v)? + "\n"))
 }
 
@@ -185,7 +191,7 @@ fn create_in(path: &Path, name: Option<&str>, resume: Option<&str>, main_id: &st
         }
         None => new_uuid(),
     };
-    list.push(Extra { name: name.clone(), id });
+    list.push(Extra { name: name.clone(), id, ids: vec![] });
     write_extras(path, &list)?;
     Ok(name)
 }
@@ -204,7 +210,7 @@ fn adopt_main_in(idf: &Path, extras_path: &Path, id: &str, bases: &[PathBuf]) ->
         } else {
             (2..).map(|n| format!("main (old {n})")).find(|n| !taken(&list, n)).unwrap()
         };
-        list.push(Extra { name: name.clone(), id: old });
+        list.push(Extra { name: name.clone(), id: old, ids: vec![] });
         write_extras(extras_path, &list)?;
         kept = Some(name);
     }
@@ -298,6 +304,105 @@ pub fn claude_id(project: &str, name: &str) -> Option<String> {
         return Some(s.trim().to_string()).filter(|s| !s.is_empty());
     }
     extras(project).ok()?.into_iter().find(|e| e.name == name).map(|e| e.id).filter(|s| !s.is_empty())
+}
+
+/// Every conversation id this session has had (earlier ones first, the current one last).
+pub fn claude_ids(project: &str, name: &str) -> Vec<String> {
+    let mut v: Vec<String> = if name == MAIN {
+        session_id_file(project).ok().map(|f| read_history(&history_file(&f))).unwrap_or_default()
+    } else {
+        extras(project).ok().and_then(|l| l.into_iter().find(|e| e.name == name)).map(|e| e.ids).unwrap_or_default()
+    };
+    v.extend(claude_id(project, name));
+    v
+}
+
+/// Earlier ids of the main session: `main-session-ids`, one per line (next to `main-session`).
+fn history_file(idf: &Path) -> PathBuf {
+    idf.with_file_name("main-session-ids")
+}
+
+fn read_history(p: &Path) -> Vec<String> {
+    fs::read_to_string(p).map(|t| t.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect()).unwrap_or_default()
+}
+
+/// The running claude moved to conversation `new` (SessionStart hook: /clear, resume, compact).
+/// Stores it as the session's id and keeps the old one in the history. Returns the old id when
+/// something changed.
+fn track_in(idf: &Path, extras_path: &Path, name: &str, new: &str) -> Result<Option<String>> {
+    let new = new.trim().to_lowercase();
+    if !is_uuid(&new) {
+        bail!("'{new}' is not a session id");
+    }
+    if name == MAIN {
+        let old = fs::read_to_string(idf).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        if old.as_deref() == Some(new.as_str()) {
+            return Ok(None);
+        }
+        if let Some(o) = &old {
+            let hf = history_file(idf);
+            let mut h = read_history(&hf);
+            h.retain(|x| *x != new);
+            h.push(o.clone());
+            store::write_atomic(&hf, &(h.join("\n") + "\n"))?;
+        }
+        store::write_atomic(idf, &format!("{new}\n"))?;
+        return Ok(Some(old.unwrap_or_default()));
+    }
+    let mut list = read_extras(extras_path)?;
+    let e = list.iter_mut().find(|e| e.name == name).with_context(|| format!("no session '{name}'"))?;
+    if e.id == new {
+        return Ok(None);
+    }
+    let old = std::mem::replace(&mut e.id, new.clone());
+    e.ids.retain(|x| *x != new);
+    if !old.is_empty() {
+        e.ids.push(old.clone());
+    }
+    write_extras(extras_path, &list)?;
+    Ok(Some(old))
+}
+
+/// The session a hook belongs to: the one that has ever held `started` (the id claude was spawned
+/// with, `CLAUDE_SESSION_ID`), which survives a rename; else the one called `name`.
+fn tracked_name(idf: &Path, extras_path: &Path, name: &str, started: Option<&str>) -> String {
+    let Some(st) = started.map(|s| s.trim().to_lowercase()).filter(|s| !s.is_empty()) else { return name.to_string() };
+    let main_has = fs::read_to_string(idf).map(|s| s.trim().to_lowercase() == st).unwrap_or(false)
+        || read_history(&history_file(idf)).iter().any(|h| h.to_lowercase() == st);
+    if main_has {
+        return MAIN.to_string();
+    }
+    let list = read_extras(extras_path).unwrap_or_default();
+    match list.iter().find(|e| e.id.to_lowercase() == st || e.ids.iter().any(|i| i.to_lowercase() == st)) {
+        Some(e) => e.name.clone(),
+        None => name.to_string(),
+    }
+}
+
+/// `tf session track` (called by claude's SessionStart hook, JSON on stdin; TF_PROJECT and
+/// TF_SESSION in the env). Never fails the hook: problems go to the server log.
+pub fn track_from_hook(stdin: &str) {
+    let (Some(project), Some(name)) = (std::env::var("TF_PROJECT").ok(), std::env::var("TF_SESSION").ok()) else { return };
+    let v: Value = serde_json::from_str(stdin).unwrap_or(Value::Null);
+    let Some(id) = v.get("session_id").and_then(Value::as_str) else { return };
+    let source = v.get("source").and_then(Value::as_str).unwrap_or("?");
+    let res = (|| {
+        let (idf, ex) = (session_id_file(&project)?, extras_file(&project)?);
+        let started = std::env::var("CLAUDE_SESSION_ID").ok();
+        let name = tracked_name(&idf, &ex, &name, started.as_deref());
+        track_in(&idf, &ex, &name, id).map(|o| (name, o))
+    })();
+    match res {
+        Ok((name, Some(old))) => slog(&format!("{project}/{name}: conversation {} -> {id} ({source})", if old.is_empty() { "-" } else { &old })),
+        Ok((_, None)) => {}
+        Err(e) => slog(&format!("{project}/{name}: track {id} ({source}) failed: {e:#}")),
+    }
+}
+
+/// The `--settings` JSON that makes claude call `tf session track` at every SessionStart.
+fn track_settings(tf: &str) -> String {
+    let cmd = format!("'{}' session track", tf.replace('\'', "'\\''"));
+    json!({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": cmd}]}]}}).to_string()
 }
 
 pub fn term_key(name: &str) -> String {
@@ -1050,6 +1155,9 @@ fn start(project: &str, name: &str, cols: u16, rows: u16) -> Result<Session> {
         }
     }
     args.extend(["-n".into(), claude_title(project, name)]);
+    if let Ok(tf) = std::env::current_exe() {
+        args.extend(["--settings".into(), track_settings(&tf.to_string_lossy())]);
+    }
     if let Some(h) = dirs_home() {
         install_skill(&h.join(".claude/skills/taskflow"), &|m| slog(m));
     }
@@ -1442,6 +1550,19 @@ pub fn kill(project: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Stops every running session and terminal of a project (nothing to do without a server).
+pub fn stop_project(project: &str) {
+    if UnixStream::connect(socket_path()).is_err() {
+        return;
+    }
+    let names = live().into_iter().filter(|s| s.project == project).map(|s| s.name).chain(
+        live_terminals().into_iter().filter(|s| s.project == project).map(|s| term_key(&s.name)),
+    );
+    for name in names.collect::<Vec<_>>() {
+        let _ = request(b'K', json!({"project": project, "name": name}).to_string().as_bytes());
+    }
+}
+
 /// Restarts a running session: the conversation continues (`--resume`), name and place stay.
 pub fn restart(project: &str, name: &str) -> Result<()> {
     if !offer_server_restart()? {
@@ -1815,7 +1936,7 @@ mod tests {
         let p = tmp();
         assert_eq!(create_in(&p, Some("old"), Some(ID1), "", &b).unwrap(), "old");
         let l = read_extras(&p).unwrap();
-        assert_eq!(l, [Extra { name: "old".into(), id: ID1.into() }]);
+        assert_eq!(l, [Extra { name: "old".into(), id: ID1.into(), ids: vec![] }]);
         // an id from another folder is fine, case does not matter
         create_in(&p, None, Some(&ID3.to_uppercase()), "", &b).unwrap();
         assert_eq!(read_extras(&p).unwrap()[1].id, ID3);
@@ -1852,7 +1973,7 @@ mod tests {
         fs::write(&idf, format!("{ID1}\n")).unwrap();
         assert_eq!(adopt_main_in(&idf, &p, ID3, &b).unwrap(), Some("main (old)".to_string()));
         assert_eq!(fs::read_to_string(&idf).unwrap().trim(), ID3);
-        assert_eq!(read_extras(&p).unwrap(), [Extra { name: "main (old)".into(), id: ID1.into() }]);
+        assert_eq!(read_extras(&p).unwrap(), [Extra { name: "main (old)".into(), id: ID1.into(), ids: vec![] }]);
         // same id again: it is main now; an extra's id: refused; nothing changes
         assert!(adopt_main_in(&idf, &p, ID3, &b).is_err());
         assert!(adopt_main_in(&idf, &p, ID1, &b).is_err());
@@ -2001,5 +2122,66 @@ mod tests {
         let mut c = UnixStream::connect(&sock).unwrap();
         send(&mut c, b'V', b"").unwrap();
         assert!(recv(&mut c).is_err());
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+    const A: &str = "11111111-1111-4111-8111-111111111111";
+    const B: &str = "22222222-2222-4222-8222-222222222222";
+    const C: &str = "33333333-3333-4333-8333-333333333333";
+
+    #[test]
+    fn track_main_and_extra() {
+        let d = std::env::temp_dir().join(format!("tf-track-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (idf, ex) = (d.join("main-session"), d.join("sessions.json"));
+        fs::write(&idf, format!("{A}\n")).unwrap();
+        assert_eq!(track_in(&idf, &ex, MAIN, A).unwrap(), None);
+        assert_eq!(track_in(&idf, &ex, MAIN, B).unwrap(), Some(A.into()));
+        assert_eq!(fs::read_to_string(&idf).unwrap().trim(), B);
+        assert_eq!(track_in(&idf, &ex, MAIN, C).unwrap(), Some(B.into()));
+        assert_eq!(read_history(&history_file(&idf)), [A, B]);
+        assert!(track_in(&idf, &ex, MAIN, "nope").is_err());
+
+        write_extras(&ex, &[Extra { name: "s2".into(), id: A.into(), ids: vec![] }]).unwrap();
+        assert_eq!(track_in(&idf, &ex, "s2", B).unwrap(), Some(A.into()));
+        assert_eq!(track_in(&idf, &ex, "s2", B).unwrap(), None);
+        let l = read_extras(&ex).unwrap();
+        assert_eq!((l[0].id.as_str(), l[0].ids.clone()), (B, vec![A.to_string()]));
+        assert!(track_in(&idf, &ex, "zz", B).is_err());
+        // an old registry (no ids key) still reads
+        fs::write(&ex, format!(r#"[{{"name":"x","id":"{A}"}}]"#)).unwrap();
+        assert!(read_extras(&ex).unwrap()[0].ids.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn rename_then_track() {
+        let d = std::env::temp_dir().join(format!("tf-track2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (idf, ex) = (d.join("main-session"), d.join("sessions.json"));
+        fs::write(&idf, format!("{C}\n")).unwrap();
+        write_extras(&ex, &[Extra { name: "old".into(), id: A.into(), ids: vec![] }]).unwrap();
+        rename_in(&ex, "old", "new").unwrap();
+        // the running claude still says TF_SESSION=old, CLAUDE_SESSION_ID=A
+        let n = tracked_name(&idf, &ex, "old", Some(A));
+        assert_eq!(n, "new");
+        assert_eq!(track_in(&idf, &ex, &n, B).unwrap(), Some(A.into()));
+        // after a second /clear the spawn id A is still in the history
+        assert_eq!(tracked_name(&idf, &ex, "old", Some(A)), "new");
+        // main is found by its spawn id too, whatever TF_SESSION says
+        assert_eq!(tracked_name(&idf, &ex, "x", Some(C)), MAIN);
+        assert_eq!(tracked_name(&idf, &ex, "x", None), "x");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn settings_has_hook() {
+        let v: Value = serde_json::from_str(&track_settings("/a b/tf")).unwrap();
+        assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][0]["command"], "'/a b/tf' session track");
     }
 }

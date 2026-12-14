@@ -141,10 +141,10 @@ impl App {
 
     pub(super) fn draw_spaces(&self, f: &mut Frame, area: Rect) {
         let d = if self.daemon_on { Span::styled(" dispatcher on ", Style::new().fg(Color::Green)) } else { Span::styled(" dispatcher off ", Style::new().fg(Color::Red)) };
-        let block = Block::bordered().border_type(BorderType::Rounded).title(" spaces ").title_top(Line::from(d).right_aligned());
-        let w = area.width.saturating_sub(4) as usize;
+        let block = Block::bordered().border_type(BorderType::Rounded).title(Line::from(vec![Span::raw(" spaces "), Span::styled(ADD_BTN, Style::new().fg(Color::Green).bold()), Span::raw(" ")])).title_top(Line::from(d).right_aligned());
+        let w = area.width.saturating_sub(2) as usize;
         let lines: Vec<Line> = if self.spaces.is_empty() {
-            vec![Line::from("no projects: press i").dim()]
+            vec![Line::from("no projects: press i or click [+]").dim()]
         } else {
             self.spaces
                 .iter()
@@ -224,7 +224,14 @@ impl App {
         let lines_first_width = lines.first().map(|l| l.width()).unwrap_or(0);
         f.render_widget(block, area);
         // what the task waits for from you stays on top, whatever the scroll
-        let body = match attention_banner(c) {
+        let pending = match self.input.as_ref().map(|i| (&i.kind, &i.prompt)) {
+            Some((InputKind::Confirm(id, Action::Accept | Action::AcceptDone), q)) if *id == c.id() => {
+                let loud = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+                Some((Color::Yellow, vec![Line::styled(format!(" ? {q} "), loud)]))
+            }
+            _ => None,
+        };
+        let body = match pending.or_else(|| attention_banner(c)) {
             Some((color, text)) => {
                 let w = inner.width.max(1) as usize;
                 let h = text.iter().map(|l| l.width().max(1).div_ceil(w)).sum::<usize>() as u16 + 1;
@@ -370,7 +377,10 @@ impl App {
             .border_style(Style::new().fg(Color::Yellow))
             .title(format!(" {} ", one_line(&inp.prompt, (w as usize).saturating_sub(4))));
         if confirm {
-            f.render_widget(Paragraph::new("y / enter: yes    any other key: no").block(block), r);
+            // a question waiting for a key: loud, so it is not mistaken for a hung screen
+            let loud = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
+            let block = block.border_style(loud).title_style(loud).style(loud);
+            f.render_widget(Paragraph::new("y / enter: yes    any other key: no").style(loud).block(block), r);
             return;
         }
         let hint = Line::from(if KBD_ENHANCED.load(std::sync::atomic::Ordering::Relaxed) {

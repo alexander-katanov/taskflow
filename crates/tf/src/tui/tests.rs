@@ -450,14 +450,14 @@ fn leads_label_shows_limit_only_when_more_can_run() {
 fn space_row_fits_and_keeps_leads_live_mark_and_count() {
     let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
     let s = Space { project: test_project("taskflow", ""), waiting: 2, unseen: 1, running: 1 };
-    let l = space_line(&s, true, true, 26);
-    assert_eq!(text(&l), "● taskflow w:1 ◉         2");
+    let l = space_line(&s, true, true, 29);
+    assert_eq!(text(&l), "● taskflow w:1 ◉         2 ✕ ");
     assert_eq!(l.spans[2].style.fg, Some(Color::Green), "running leads are green");
     let long = Space { project: test_project("a-very-long-project-name", "workspace: copy\nmax_leads: 3\n"), waiting: 12, unseen: 0, running: 0 };
-    let l = space_line(&long, false, true, 20);
+    let l = space_line(&long, false, true, 23);
     let t = text(&l);
-    assert_eq!(t.chars().count(), 20, "fills the row exactly: {t:?}");
-    assert!(t.starts_with("  a-very") && t.contains(" w:0/3 ◉") && t.ends_with("12"), "{t:?}");
+    assert_eq!(t.chars().count(), 23, "fills the row exactly: {t:?}");
+    assert!(t.starts_with("  a-very") && t.contains(" w:0/3 ◉") && t.ends_with("12 ✕ "), "{t:?}");
     assert_eq!(l.spans[2].style.fg, Some(Color::DarkGray), "idle is dim");
 }
 
@@ -749,6 +749,17 @@ fn header_button_click_opens_the_new_session_prompt() {
     app.input = None;
     click(&mut app, 3, header_y);
     assert!(app.input.is_none());
+}
+
+#[test]
+fn spaces_plus_button_opens_the_project_picker() {
+    let mut app = app_with_sessions();
+    app.spaces_area = Rect::new(0, 0, 40, 4);
+    click(&mut app, 10, 0);
+    assert!(app.picker.is_some());
+    app.picker = None;
+    click(&mut app, 3, 0); // on the word 'spaces': nothing
+    assert!(app.picker.is_none());
 }
 
 fn conv(id: &str, title: &str) -> session::Conversation {
@@ -1274,4 +1285,17 @@ fn update_banner_u_opens_the_info_page_and_esc_closes_it() {
     assert!(app.update_info);
     key(&mut app, KeyCode::Char('q'));
     assert!(!app.update_info);
+}
+
+#[test]
+fn confirm_box_is_loud_yellow() {
+    let mut app = App::new(None).unwrap();
+    app.input = Some(Input::new(InputKind::Confirm("T-1".into(), Action::Accept), "Accept T-1 → Done? (y / esc)".into()));
+    let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    term.draw(|f| app.draw_input(f, f.area())).unwrap();
+    let buf = term.backend().buffer();
+    let cell = (0..24).flat_map(|y| (0..80).map(move |x| (x, y))).find(|&(x, y)| buf[(x, y)].symbol() == "A" && y > 0).expect("prompt drawn");
+    let st = buf[cell].style();
+    assert_eq!(st.bg, Some(ratatui::style::Color::Yellow));
+    assert!(st.add_modifier.contains(ratatui::style::Modifier::BOLD));
 }

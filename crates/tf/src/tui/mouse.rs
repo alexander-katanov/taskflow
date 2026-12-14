@@ -40,11 +40,22 @@ impl App {
             self.toggle_dispatcher();
             return;
         }
+        // [+] in the spaces title: " spaces " is 8 cells after the corner, then the 3-cell button
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && m.row == sp.y && m.column >= sp.x + 9 && m.column < sp.x + 12 {
+            self.open_project_picker();
+            return;
+        }
         let inside = |r: Rect| m.column > r.x && m.column + 1 < r.x + r.width && m.row > r.y && m.row + 1 < r.y + r.height;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside(self.spaces_area) => {
                 let i = (m.row - self.spaces_area.y - 1) as usize;
                 if i >= self.spaces.len() {
+                    return;
+                }
+                let w = self.spaces_area.width.saturating_sub(2) as usize;
+                let col = (m.column - self.spaces_area.x - 1) as usize;
+                if w.checked_sub(col + 1).is_some_and(|from_end| from_end < 3) {
+                    self.ask_remove_project(i);
                     return;
                 }
                 self.switch_project(i);

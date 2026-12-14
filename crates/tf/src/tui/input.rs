@@ -20,6 +20,8 @@ pub(super) enum Action {
     AdoptMain,
     /// Done / Failed → Review (y / enter / r), ToDo (t) or Backlog (b)
     Reopen,
+    /// remove the project named in the Confirm's string from tf (its data moves to removed/)
+    RemoveProject,
     /// tools screen: turn off everything unused in the last 30 days
     ToolsUnused,
 }
@@ -275,6 +277,7 @@ impl App {
                     Action::StopSession => self.stop_session(&id),
                     Action::AdoptMain => self.adopt_main(&id),
                     Action::ToolsUnused => self.tools_off_unused(),
+                    Action::RemoveProject => self.remove_project(&id),
                     Action::Reopen | Action::RestartTf => {}
                 }
             }
