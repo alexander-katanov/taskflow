@@ -197,6 +197,40 @@ impl Tracker {
         write_atomic(&c.path, &c.render())
     }
 
+    /// Read-modify-write of one card safe against a concurrent writer: takes a lock file next to
+    /// the card, re-reads the card from disk (so a write made since this tracker loaded survives),
+    /// applies `f`, saves, and refreshes the in-memory copy.
+    pub fn update_locked(&mut self, id: &str, f: impl FnOnce(&mut Card)) -> Result<()> {
+        let id = normalize_id(id);
+        let path = self.get(&id)?.path.clone();
+        let lock = path.with_extension("md.lock");
+        let mut tries = 0;
+        loop {
+            match fs::OpenOptions::new().write(true).create_new(true).open(&lock) {
+                Ok(_) => break,
+                Err(_) => {
+                    tries += 1;
+                    let stale = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e.as_secs() > 10);
+                    if stale || tries > 100 {
+                        let _ = fs::remove_file(&lock);
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                    }
+                }
+            }
+        }
+        let res = (|| -> Result<Card> {
+            let mut c = Card::parse(path.clone(), &fs::read_to_string(&path)?)?;
+            f(&mut c);
+            write_atomic(&path, &c.render())?;
+            Ok(c)
+        })();
+        let _ = fs::remove_file(&lock);
+        let c = res?;
+        *self.get_mut(&id)? = c;
+        Ok(())
+    }
+
     pub fn tasks(&self) -> impl Iterator<Item = &Card> {
         self.cards.iter().filter(|c| c.parent().is_none() && !c.id().contains('.'))
     }

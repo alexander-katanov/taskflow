@@ -20,6 +20,7 @@ mod toolsui;
 mod tests;
 
 use self::{card::*, draw::*, form::*, input::*, picker::*, sessions::*, toolsui::*};
+use crate::dispatch_events::{self, DispAction, Dot};
 use crate::session::{self, Attached};
 use crate::{blockers_str, daemon, impediment_reason, last_question, ops, run};
 use anyhow::Result;
@@ -116,6 +117,21 @@ enum Row {
     Session(String),
     /// a plain shell terminal of the project (name without the `term:` prefix)
     Terminal(String),
+    /// the dispatcher, pinned first in SESSIONS: read-only log, cannot be closed
+    Dispatcher,
+}
+
+/// `sel_sess` value of the dispatcher row (not a valid session name)
+pub(super) const DISP_KEY: &str = "tf:dispatcher";
+
+/// Is this the row that `sel_sess` = `n` names?
+fn is_sess_row(r: &Row, n: &str) -> bool {
+    match r {
+        Row::Session(s) => s == n,
+        Row::Terminal(s) => session::term_key(s) == n,
+        Row::Dispatcher => n == DISP_KEY,
+        _ => false,
+    }
 }
 
 #[derive(Debug, PartialEq, Clone, Copy)]
@@ -126,6 +142,8 @@ enum View {
     Empty,
     /// the project's main session (interactive claude), keys go to it
     Session,
+    /// the dispatcher's read-only live log
+    Dispatcher,
 }
 
 enum InputKind {
@@ -183,8 +201,12 @@ struct App {
     daemon_on: bool,
     /// parts (dispatcher, sessions) that run an older build than the installed tf
     outdated: Vec<&'static str>,
+    /// busy sessions the last restart skipped (the banner names them)
+    skipped_busy: Vec<String>,
     /// where the banner was drawn (a click restarts)
     banner_area: Rect,
+    /// PR events up to this time were already shown (an approved PR flashes once)
+    pr_events_ts: u64,
     /// a newer release to tell about (not dismissed), its banner row, and the info page
     update: Option<crate::update::Release>,
     update_area: Rect,
@@ -401,12 +423,14 @@ impl App {
             first_scan: true,
             daemon_on: false,
             outdated: vec![],
+            skipped_busy: vec![],
             banner_area: Rect::default(),
             update: None,
             update_area: Rect::default(),
             update_info: false,
             children: vec![],
             last_refresh: Instant::now(),
+            pr_events_ts: crate::phase::now(),
             repaint: false,
             pane_lines: 0,
             pane_height: 0,
@@ -473,11 +497,15 @@ sess_sel_text: String::new(),
         self.children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.daemon_on = daemon::daemon_pid().is_some();
         self.outdated = crate::restart::old_parts(daemon::daemon_outdated(), session::outdated_server().is_some());
+        if !self.outdated.contains(&"sessions") {
+            self.skipped_busy.clear();
+        }
         self.update = crate::update::to_show();
         if self.update.is_none() && !self.update_info {
             crate::update::spawn_check();
         }
         self.refresh_live();
+        self.flash_pr_events();
         let projects = match list_projects() {
             Ok(p) => p,
             Err(e) => {
@@ -517,6 +545,19 @@ sess_sel_text: String::new(),
         }
         self.tracker = cur_tracker;
         self.build_rows();
+    }
+
+    /// A PR the watcher saw approved: one flash.
+    fn flash_pr_events(&mut self) {
+        let from = self.pr_events_ts;
+        let ev = dispatch_events::tail(40);
+        if let Some(e) = ev.iter().rev().find(|e| e.kind == "pr_approved" && e.ts > from) {
+            let text = e.text.clone();
+            self.flash(text, false);
+        }
+        if let Some(m) = ev.iter().map(|e| e.ts).max() {
+            self.pr_events_ts = self.pr_events_ts.max(m);
+        }
     }
 
     fn beep(&mut self) {
@@ -580,7 +621,7 @@ sess_sel_text: String::new(),
         }
         self.rows = rows;
         // a closed or renamed session can't stay selected
-        if self.sel_sess.as_ref().is_some_and(|n| !self.rows.iter().any(|r| matches!(r, Row::Session(s) if s == n) || matches!(r, Row::Terminal(s) if session::term_key(s) == *n))) {
+        if self.sel_sess.as_ref().is_some_and(|n| !self.rows.iter().any(|r| is_sess_row(r, n))) {
             self.sel_sess = None;
         }
         // keep the selection on the same task; else the first task
@@ -590,7 +631,7 @@ sess_sel_text: String::new(),
             self.scroll = 0;
         }
         let idx = match &self.sel_sess {
-            Some(n) => self.rows.iter().position(|r| matches!(r, Row::Session(s) if s == n) || matches!(r, Row::Terminal(s) if session::term_key(s) == *n)),
+            Some(n) => self.rows.iter().position(|r| is_sess_row(r, n)),
             // an empty page has nothing highlighted
             None if self.view == View::Empty => None,
             None => self.rows.iter().position(|r| matches!(r, Row::Task(i) if Some(i) == self.sel.as_ref())),
@@ -629,6 +670,7 @@ sess_sel_text: String::new(),
                 Row::Task(i) => Some((false, i.clone())),
                 Row::Session(n) => Some((true, n.clone())),
                 Row::Terminal(n) => Some((true, session::term_key(n))),
+                Row::Dispatcher => Some((true, DISP_KEY.to_string())),
                 _ => None,
             })
             .collect();
@@ -642,6 +684,9 @@ sess_sel_text: String::new(),
         let i = ids.iter().position(|x| *x == cur).unwrap_or(0) as i32;
         let n = (i + delta).clamp(0, ids.len() as i32 - 1) as usize;
         if ids[n] != cur {
+            if self.view == View::Dispatcher {
+                self.view = View::Card;
+            }
             if ids[n].0 {
                 self.sel_sess = Some(ids[n].1.clone());
             } else {

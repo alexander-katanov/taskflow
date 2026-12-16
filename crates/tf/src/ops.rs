@@ -54,6 +54,68 @@ pub fn change_status(t: &mut Tracker, id: &str, to: &str, who: &str, note: Optio
     Ok(id)
 }
 
+/// Valid targets for `tf mv`, for the help text and errors.
+pub const MV_TARGETS: &str = "backlog, todo, in_progress, needs_input, impediment, review, done, failed, cancelled (also: accept, reject, close, pause, reopen; case-insensitive, TUI names like \"In progress\" work)";
+
+/// Normalises a status name: case-insensitive, spaces / hyphens as underscores ("In progress").
+pub fn norm_status(s: &str) -> String {
+    let n = s.trim().to_lowercase().replace([' ', '-'], "_");
+    match n.as_str() {
+        "inprogress" | "progress" => "in_progress".into(),
+        "needsinput" | "needs" | "input" => "needs_input".into(),
+        "canceled" | "close" | "closed" => "cancelled".into(),
+        "accept" | "accepted" => "accept".into(),
+        _ => n,
+    }
+}
+
+/// Generic `tf mv`: maps the target to the dedicated transition (same rules and errors as
+/// `tf todo / pause / accept / reject / close / reopen`); the rest goes through `change_status`.
+/// `force` skips the checks and sets the status as is.
+pub fn mv(t: &mut Tracker, id: &str, target: &str, who: &str, note: Option<&str>, force: bool) -> Result<String> {
+    let to = norm_status(target);
+    let nid = normalize_id(id);
+    let c = t.get(&nid)?;
+    let is_sub = c.parent().is_some();
+    let from = c.status();
+    let all: Vec<&str> = TASK_STATUSES.iter().chain(SUB_STATUSES.iter()).copied().collect();
+    if !all.contains(&to.as_str()) && !matches!(to.as_str(), "accept" | "reject" | "pause" | "reopen") {
+        bail!("unknown status {target:?}; valid: {MV_TARGETS}");
+    }
+    if force || is_sub {
+        if matches!(to.as_str(), "accept" | "reject" | "pause" | "reopen") {
+            bail!("{nid}: {to} is not a status; use `tf {to}`");
+        }
+        let id = change_status(t, &nid, &to, who, note, force)?;
+        return Ok(format!("{id} → {}", model::label(&to)));
+    }
+    let closed = matches!(from.as_str(), "done" | "failed" | "cancelled");
+    match to.as_str() {
+        "cancelled" => close(t, &nid, note, who),
+        "accept" => accept(t, &nid, who),
+        "done" | "failed" if from == "review" => {
+            let r = accept(t, &nid, who)?;
+            if !r.ends_with(model::label(&to)) {
+                bail!("{nid}: the outcome says {}; {to} does not match (tf accept {nid} follows the outcome)", r.rsplit("→ ").next().unwrap_or("?"));
+            }
+            Ok(r)
+        }
+        "reject" => reject(t, &nid, note.unwrap_or("sent back"), who),
+        "pause" => pause(t, &nid, who),
+        "reopen" => reopen(t, &nid, if from == "cancelled" { "backlog" } else { "review" }, who, note),
+        "backlog" if closed => reopen(t, &nid, "backlog", who, note),
+        "backlog" if from != "backlog" => pause(t, &nid, who),
+        "todo" if closed => reopen(t, &nid, "todo", who, note),
+        "todo" if from == "backlog" => todo(t, &nid, who),
+        "todo" if matches!(from.as_str(), "review" | "needs_input" | "impediment") => reject(t, &nid, note.unwrap_or("sent back"), who),
+        "review" if closed => reopen(t, &nid, "review", who, note),
+        _ => {
+            let id = change_status(t, &nid, &to, who, note, false)?;
+            Ok(format!("{id} → {}", model::label(&to)))
+        }
+    }
+}
+
 /// Archives every closed task of the project that was closed more than `archive_after` working
 /// days ago (no-op when the setting is off). Returns the archived ids.
 pub fn archive_old(t: &mut Tracker, who: &str) -> Result<Vec<String>> {
@@ -199,9 +261,21 @@ fn accept_inner(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
 /// Review (or any lead state) → ToDo with comments; clears the outcome.
 pub fn reject(t: &mut Tracker, id: &str, text: &str, who: &str) -> Result<String> {
     let _s = tf_core::trace::span("reject").task(&normalize_id(id));
-    let id = change_status(t, id, "todo", who, Some(&format!("sent back: {text}")), false)?;
+    let id = normalize_id(id);
+    let escalate = t.get(&id).is_ok_and(|c| c.parent().is_none() && matches!(c.status().as_str(), "review" | "needs_input" | "impediment"));
+    let id = change_status(t, &id, "todo", who, Some(&format!("sent back: {text}")), false)?;
     t.get_mut(&id)?.front.set_raw("outcome", "");
     t.save(&id)?;
+    if escalate {
+        match crate::escalate::on_send_back(t, &id, who)? {
+            crate::escalate::Outcome::NeedsHuman(n) => {
+                change_status(t, &id, "needs_input", who, Some(&format!("{n} rounds, needs a human")), true)?;
+                return Ok(format!("{id} → Needs input ({n} rounds, needs a human)"));
+            }
+            crate::escalate::Outcome::Step(s) => return Ok(format!("{id} → ToDo (next run: {})", s.label())),
+            crate::escalate::Outcome::None => {}
+        }
+    }
     Ok(format!("{id} → ToDo"))
 }
 
@@ -584,6 +658,34 @@ mod reopen_tests {
     }
 
     #[test]
+    fn mv_maps_to_the_dedicated_transitions() {
+        assert_eq!(norm_status("In progress"), "in_progress");
+        assert_eq!(norm_status("ToDo"), "todo");
+        assert_eq!(norm_status("Needs input"), "needs_input");
+        let mut t = tracker("mv1", "done", "success");
+        mv(&mut t, "T-1", "Review", "you", None, false).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "review");
+        let e = mv(&mut t, "T-1", "failed", "you", None, false).unwrap_err().to_string();
+        assert!(e.contains("outcome"), "{e}");
+        mv(&mut t, "T-1", "DONE", "you", None, false).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "done");
+        mv(&mut t, "T-1", "backlog", "you", None, false).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "backlog");
+        mv(&mut t, "T-1", "ToDo", "you", None, false).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "todo");
+        mv(&mut t, "T-1", "close", "you", Some("nah"), false).unwrap();
+        assert_eq!(t.get("T-1").unwrap().status(), "cancelled");
+        assert!(mv(&mut t, "T-1", "nonsense", "you", None, false).unwrap_err().to_string().contains("valid:"));
+        let mut t = tracker("mv2", "in_progress", "");
+        assert!(mv(&mut t, "T-1", "cancelled", "you", None, false).unwrap_err().to_string().contains("pause"));
+        let mut t = tracker("mv3", "review", "success");
+        mv(&mut t, "T-1", "todo", "you", Some("redo"), false).unwrap();
+        let c = t.get("T-1").unwrap();
+        assert_eq!(c.status(), "todo");
+        assert!(c.section("History").unwrap().contains("sent back: redo"));
+    }
+
+    #[test]
     fn in_progress_cannot_be_closed() {
         let mut t = tracker("ip", "in_progress", "");
         let e = close(&mut t, "T-1", None, "you").unwrap_err().to_string();
@@ -748,7 +850,7 @@ mod pause_tests {
     }
 }
 
-pub const MODELS: &[&str] = &["opus", "sonnet", "haiku"];
+pub const MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
 pub const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
 
 /// A base branch name as stored on the card: no `origin/` prefix, no spaces; "" = unset.
@@ -779,7 +881,7 @@ pub struct TaskEdit {
 }
 
 /// Edits a task's title, description, lead model and lead effort; every other section stays as it is.
-/// Refused while its lead runs. Model and effort only change in Backlog / ToDo (a later run would
+/// While its lead runs only the title may change (reloaded under a lock); the rest is refused. Model and effort only change in Backlog / ToDo (a later run would
 /// not pick them up for a lead that has already worked). One History line lists what changed.
 pub fn edit_task(t: &mut Tracker, id: &str, e: &TaskEdit, who: &str) -> Result<String> {
     let id = normalize_id(id);
@@ -789,8 +891,26 @@ pub fn edit_task(t: &mut Tracker, id: &str, e: &TaskEdit, who: &str) -> Result<S
     }
     // the lead itself may record the base it found in the description while it runs
     let only_base_by_lead = who == "lead" && e.base.is_some() && e.title.is_none() && e.desc.is_none() && e.model.is_none() && e.effort.is_none() && e.browser.is_none() && e.repos.is_none();
-    if let Some(pid) = crate::run::running_lead(t, &id).filter(|_| !only_base_by_lead) {
-        bail!("{id}: a lead is running (pid {pid}); wait for it to stop");
+    // metadata that cannot conflict with what a lead writes: title only
+    let only_title = e.title.is_some() && e.desc.is_none() && e.model.is_none() && e.effort.is_none() && e.base.is_none() && e.browser.is_none() && e.repos.is_none();
+    if let Some(pid) = crate::run::running_lead(t, &id).filter(|_| !only_base_by_lead && !only_title) {
+        bail!("{id}: a lead is running (pid {pid}); only the title can be edited meanwhile (wait for it to stop for the rest)");
+    }
+    if only_title && crate::run::running_lead(t, &id).is_some() {
+        let x = e.title.as_deref().unwrap_or("").trim().to_string();
+        if x.is_empty() {
+            bail!("the title cannot be empty");
+        }
+        if t.get(&id)?.title() == x {
+            return Ok(format!("{id}: nothing changed"));
+        }
+        t.update_locked(&id, |c| {
+            if c.title() != x {
+                c.front.set("title", &x);
+                hist(c, who, "edited title");
+            }
+        })?;
+        return Ok(format!("{id}: edited title"));
     }
     if e.browser.is_some() && who == "lead" {
         bail!("only the human can give a task a browser; ask with tf ask");
@@ -1018,6 +1138,31 @@ mod edit_tests {
         let err = edit_task(&mut t, "T-1", &e, "you").unwrap_err().to_string();
         assert!(err.contains("lead is running"), "{err}");
         assert_eq!(t.get("T-1").unwrap().section("Description").unwrap(), "old");
+    }
+
+    #[test]
+    fn title_is_edited_while_lead_runs_and_keeps_its_writes() {
+        let mut t = tracker("runtitle", "in_progress");
+        let dir = t.project.runs_dir().join("T-1");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("lead.pid"), format!("{}\n", std::process::id())).unwrap();
+        // the lead writes the card after this tracker loaded it
+        let mut other = Tracker::load(t.project.clone()).unwrap();
+        other.get_mut("T-1").unwrap().set_section("Plan", "lead's new plan");
+        other.save("T-1").unwrap();
+        let e = TaskEdit { title: Some("new title".into()), ..Default::default() };
+        edit_task(&mut t, "T-1", &e, "you").unwrap();
+        let t2 = Tracker::load(t.project.clone()).unwrap();
+        let c = t2.get("T-1").unwrap();
+        assert_eq!(c.title(), "new title");
+        assert_eq!(c.section("Plan").unwrap(), "lead's new plan");
+        assert!(c.section("History").unwrap().contains("you: edited title"));
+        // title with something else is still refused
+        let e = TaskEdit { title: Some("x".into()), model: Some("opus".into()), ..Default::default() };
+        assert!(edit_task(&mut t, "T-1", &e, "you").unwrap_err().to_string().contains("lead is running"));
+        let e = TaskEdit { title: Some("x".into()), desc: Some("d".into()), ..Default::default() };
+        assert!(edit_task(&mut t, "T-1", &e, "you").is_err());
+        assert!(edit_task(&mut t, "T-1", &TaskEdit { title: Some(" ".into()), ..Default::default() }, "you").is_err());
     }
 
     #[test]

@@ -51,7 +51,7 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let [mut main, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         self.banner_area = Rect::default();
-        if let Some(t) = crate::restart::banner_text(&self.outdated).filter(|_| main.height > 4) {
+        if let Some(t) = crate::restart::banner_text(&self.outdated, &self.skipped_busy).filter(|_| main.height > 4) {
             let [b, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
             f.render_widget(Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Yellow))).style(Style::new().bg(Color::Yellow)), b);
             self.banner_area = b;
@@ -79,6 +79,7 @@ impl App {
             View::Log => self.draw_log(f, right),
             View::Empty => f.render_widget(Block::bordered().border_type(BorderType::Rounded), right),
             View::Session => self.draw_session(f, right),
+            View::Dispatcher => self.draw_dispatcher(f, right),
         }
         self.right = right;
         self.draw_footer(f, foot);
@@ -182,6 +183,7 @@ impl App {
                     Span::styled(h.clone(), Style::new().fg(Color::DarkGray).bold()),
                     Span::styled(format!("  {key}"), Style::new().fg(Color::DarkGray)),
                 ])),
+                Row::Dispatcher => ListItem::new(dispatcher_line(w, self.disp_dot())),
                 Row::Session(n) => ListItem::new(session_line(n, w, self.has_unseen(&t.project.name, n), self.is_live(&t.project.name, n))),
                 Row::Task(id) => match t.get(id) {
                     Ok(c) => ListItem::new(task_line(t, c, !self.is_seen(t, c))),
@@ -313,9 +315,9 @@ impl App {
         let st = if self.sel_sess.is_some() { String::new() } else { self.card().map(|c| c.status()).unwrap_or_default() };
         let state = keymap::BarState {
             no_project: self.spaces.is_empty(),
-            session: self.sel_sess.as_ref().map(|s| s == session::MAIN),
+            session: self.sel_sess.as_ref().map(|s| s == session::MAIN || s == DISP_KEY),
             status: &st,
-            log: self.view == View::Log,
+            log: self.view == View::Log || self.view == View::Dispatcher,
             delivery_failed: self.delivery_failed(),
         };
         let keys = keymap::bar(&state, area.width as usize);

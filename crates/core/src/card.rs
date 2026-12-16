@@ -146,7 +146,7 @@ impl Card {
 
 /// The card's own sections. Any other `## X` line is text of the section before it.
 pub const KNOWN_SECTIONS: &[&str] =
-    &["Description", "Task", "Acceptance", "Plan", "Questions", "Decisions", "History", "Summary", "Result", "Review"];
+    &["Description", "Task", "Acceptance", "Plan", "Questions", "Decisions", "History", "Summary", "Result", "Review", "PR status", "Review feedback"];
 
 fn is_known_heading(line: &str) -> bool {
     KNOWN_SECTIONS.iter().any(|n| is_heading(line, n))

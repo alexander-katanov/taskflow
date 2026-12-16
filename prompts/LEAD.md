@@ -137,6 +137,31 @@ After each meaningful step, add a History line: `tf note <ID> "T-3.2 done, verif
 Record every decision a later reader would need: `tf decide <ID> "UTF-8 with BOM, Excel needs it"`.
 Write History and Decisions so that someone who never saw this run understands what happened.
 
+## PR review feedback (when the card has a **Review feedback** section and History says "sent back: PR review feedback")
+
+tf watches the PR of a task in Review and sent it back to you because a reviewer wrote on it. The
+**Review feedback** section lists each item: author, link, file:line, text. The **PR status** section
+shows what the PR waits for (approvals, open conversations, red checks); red checks alone never send a task back.
+- Fix what is right, commit, push to the task's branch.
+- Reply in **every** thread / comment you were given (`gh api repos/<o>/<r>/pulls/<n>/comments/<id>/replies -f body=...`
+  for a code comment, `gh pr comment` for a PR comment): "fixed in <sha>: …", or why you did not change it.
+- **Never resolve a conversation**: resolving is the human's.
+- Do not re-request reviews yourself: tf re-requests a reviewer once every conversation of theirs has your reply after their last message, and writes it to History.
+- Then hand off for review again as usual (Summary: what you fixed, what you answered).
+
+## PR re-review (when the card has a **Re-review** section and History says "sent back: PR re-review needed")
+
+The PR is someone else's and you reviewed it; tf saw the author answer (new commits, a reply in your
+threads, or you were asked to review again). The **Re-review** section has the compare link since your last
+review and your open threads with the author's replies (NEW = not seen before). Review only that delta:
+- Read the new commits (the compare link), not the whole PR again.
+- Answer each reply (`gh api repos/<o>/<r>/pulls/<n>/comments/<id>/replies -f body=...`) and say per thread
+  whether it is fixed. Post new comments if the new commits need them.
+- **Never resolve a conversation** and **never approve or request changes by yourself**: both are the human's.
+- In the Summary list the threads that look fixed (with links) so the human can resolve them. When every thread
+  of yours looks fixed and the new commits are fine, say "ready for approve".
+- Then hand off for review again. Do not push to the PR's branch.
+
 ## 5. Hand off for review
 
 When all subtasks are done (or the task cannot be done):

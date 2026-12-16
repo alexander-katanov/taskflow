@@ -934,6 +934,31 @@ fn config_bases() -> Vec<PathBuf> {
     bases
 }
 
+/// claude's own state for a process (`status` in `<config dir>/sessions/<pid>.json`, e.g. "idle"),
+/// None when claude wrote no such file.
+fn claude_status(pid: u32) -> Option<String> {
+    let name = format!("{pid}.json");
+    config_bases().iter().find_map(|b| {
+        let v: Value = serde_json::from_slice(&fs::read(b.join("sessions").join(&name)).ok()?).ok()?;
+        v["status"].as_str().map(str::to_string)
+    })
+}
+
+/// Is a turn really running? claude's own status wins ("idle" = not busy, anything else = busy);
+/// without it, PTY output within BUSY_MS (an idle claude redraws too, so this is only a fallback).
+pub fn decide_busy(status: Option<&str>, last_output: u64, now_ms: u64) -> bool {
+    match status {
+        Some(st) => st != "idle",
+        None => now_ms.saturating_sub(last_output) < BUSY_MS,
+    }
+}
+
+impl LiveSession {
+    pub fn is_busy(&self) -> bool {
+        decide_busy(claude_status(self.pid).as_deref(), self.last_output, now_ms())
+    }
+}
+
 /// The transcript claude keeps for a session: `<config dir>/projects/<cwd>/<id>.jsonl`.
 pub fn find_transcript(id: &str) -> Option<PathBuf> {
     find_transcript_in(&config_bases(), id)

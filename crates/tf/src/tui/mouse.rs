@@ -85,6 +85,15 @@ impl App {
                             None => self.open_session_named(&name),
                         }
                     }
+                    Some(Row::Dispatcher) => {
+                        self.sel_sess = Some(DISP_KEY.to_string());
+                        self.list.select(Some(i));
+                        if btn == Some(SessBtn::Dispatcher) && dispatch_events::action(self.disp_dot()).is_some() {
+                            self.dispatcher_action();
+                        } else {
+                            self.show_dispatcher();
+                        }
+                    }
                     Some(Row::Session(name)) if btn.is_some() => {
                         // the buttons act through the key paths: the prompt, and y / esc for a running session
                         self.sel_sess = Some(name);

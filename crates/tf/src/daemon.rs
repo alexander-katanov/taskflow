@@ -2,6 +2,7 @@
 //! tasks are ready, resumes them after an answer or a fixed impediment, restarts crashed ones, and
 //! runs the delivery phase after accept. Installed as a launchd agent so it survives closed terminals.
 
+use crate::dispatch_events::{self as events, Event};
 use crate::run::{after_accept_steps, lead_limit, pid_alive, running_lead};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
@@ -76,6 +77,14 @@ struct Dispatcher {
     decided: HashMap<(String, String), String>,
     /// last time old closed tasks were archived (at start, then hourly)
     last_archive: Option<std::time::Instant>,
+    /// what the status file says now (written only when it changes)
+    status: events::Status,
+    /// the usage limit last announced as an event (its end), so it is said once
+    limit_said: Option<u64>,
+    /// the PR watcher (tasks in Review with a PR on GitHub)
+    pr: std::sync::Arc<std::sync::Mutex<crate::prwatch::Watcher>>,
+    /// a PR poll is running on its own thread (gh can be slow: it must never hold the dispatch loop)
+    pr_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn run_forever() -> Result<()> {
@@ -89,15 +98,23 @@ pub fn run_forever() -> Result<()> {
     fs::write(build_file(), format!("{}\n", env!("TF_VERSION")))?;
     fs::write(pid_file(), format!("{}\n", std::process::id()))?;
     log(&format!("tf daemon started (pid {}), home {}", std::process::id(), store::home().display()));
-    let mut d = Dispatcher::default();
+    events::trim();
+    events::emit(Event::new("system", format!("dispatcher started (build {}, pid {})", env!("TF_VERSION"), std::process::id())));
+    let mut d = Dispatcher {
+        status: events::Status { build: env!("TF_VERSION").into(), pid: std::process::id(), started: crate::phase::now(), next: String::new() },
+        ..Default::default()
+    };
     loop {
         if d.last_archive.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(3600)) {
             d.last_archive = Some(std::time::Instant::now());
             crate::ops::archive_all("tf");
+            events::trim();
         }
         if let Err(e) = d.tick() {
             log(&format!("error: {e:#}"));
+            events::emit(Event::new("error", format!("error: {e:#}")));
         }
+        d.publish_status();
         std::thread::sleep(POLL);
     }
 }
@@ -107,6 +124,8 @@ impl Dispatcher {
         let _s = tf_core::trace::span("daemon.tick").min_ms(100);
         self.reap()?;
         crate::update::spawn_check();
+        self.say_limit();
+        self.poll_prs();
         for p in list_projects()? {
             let t = Tracker::load(p.clone())?;
             let name = p.name.clone();
@@ -199,6 +218,57 @@ impl Dispatcher {
         Ok(())
     }
 
+    /// Starts one PR watcher pass on its own thread, unless the last one is still running.
+    fn poll_prs(&mut self) {
+        use std::sync::atomic::Ordering;
+        if self.pr_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (w, busy) = (self.pr.clone(), self.pr_busy.clone());
+        std::thread::spawn(move || {
+            if let Ok(mut w) = w.lock() {
+                if let Err(e) = w.tick(&crate::prwatch::GhApi, crate::phase::now()) {
+                    log(&format!("pr watch: {e:#}"));
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// One event when a usage limit starts to hold ("rate limited until 17:00").
+    fn say_limit(&mut self) {
+        match crate::limit::active() {
+            Some(l) if self.limit_said != Some(l.until) => {
+                self.limit_said = Some(l.until);
+                events::emit(Event::new("limit", format!("rate limited until {}: nothing starts before", crate::limit::clock(l.until))));
+            }
+            None if self.limit_said.is_some() => {
+                self.limit_said = None;
+                events::emit(Event::new("limit", "usage limit is over: starting leads again"));
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes the status file when what it says changed (uptime is derived from `started`).
+    fn publish_status(&mut self) {
+        let next = match self.last_archive {
+            Some(t) => {
+                let left = 3600u64.saturating_sub(t.elapsed().as_secs());
+                format!("archive old tasks at {}", crate::limit::clock(crate::phase::now() + left))
+            }
+            None => String::new(),
+        };
+        let next = match crate::limit::active() {
+            Some(l) => format!("leads can start again at {}", crate::limit::clock(l.until)),
+            None => next,
+        };
+        if next != self.status.next || !std::path::Path::new(&events::status_path()).exists() {
+            self.status.next = next;
+            events::write_status(&self.status);
+        }
+    }
+
     /// The task is ready but cannot start: say why in its state file (the board shows it) and, when
     /// the reason changed, in the dispatcher log.
     fn queued(&mut self, t: &Tracker, project: &str, id: &str, why: &str) {
@@ -214,6 +284,7 @@ impl Dispatcher {
         let key = (project.to_string(), id.to_string());
         if self.decided.get(&key).map(String::as_str) != Some(what) {
             log(&format!("{project} {id}: {what}"));
+            events::emit(Event::new(if what.starts_with("queued") { "queue" } else { "lead" }, format!("{id}: {what}")).task(project, id));
             self.decided.insert(key, what.to_string());
         }
     }
@@ -230,6 +301,7 @@ impl Dispatcher {
         let child = cmd.spawn().context("failed to start tf run")?;
         let what = if kind == Kind::Delivery { "delivery" } else { "lead" };
         log(&format!("{project} {id}: started {what} (pid {})", child.id()));
+        events::emit(Event::new(if kind == Kind::Delivery { "delivery" } else { "lead" }, format!("started {what} for {id}")).task(project, id));
         self.decided.remove(&(project.to_string(), id.to_string()));
         self.jobs.insert((project.to_string(), id.to_string()), Job { child, kind, chrome });
         Ok(())
@@ -256,7 +328,11 @@ impl Dispatcher {
             } else if !(kind == Kind::Lead && status.as_deref() == Some("in_progress")) {
                 self.no_handoff.remove(&key);
             }
-            log(&format!("{project} {id}: run finished ({st}), status {}", status.unwrap_or_default()));
+            let status = status.unwrap_or_default();
+            log(&format!("{project} {id}: run finished ({st}), status {status}"));
+            let what = if kind == Kind::Delivery { "delivery" } else { "lead" };
+            let how = if st.success() { "finished" } else { "failed" };
+            events::emit(Event::new(what, format!("{what} for {id} {how}, task is now {}", if status.is_empty() { "unknown" } else { &status })).task(&project, &id));
         }
         Ok(())
     }
@@ -274,6 +350,7 @@ impl Dispatcher {
         );
         t.save(id)?;
         log(&format!("{} {id}: → impediment (no hand-off)", t.project.name));
+        events::emit(Event::new("lead", format!("{id} → Impediment: the lead stopped {MAX_NO_HANDOFF} times without a hand-off")).task(&t.project.name, id));
         Ok(())
     }
 }

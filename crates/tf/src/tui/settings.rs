@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const MODELS: &[&str] = &["opus", "sonnet", "haiku"];
+pub(super) const MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
 pub(super) const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
 /// Reviewer choices start with "worker": unset, the reviewer follows worker_model / worker_effort.
 pub(super) const REVIEWER_MODELS: &[&str] = &["worker", "opus", "sonnet", "haiku"];
@@ -13,6 +13,7 @@ pub(super) const SETTINGS: &[(&str, &[&str])] = &[
     ("lead_model_auto", &["off", "on"]),
     ("lead_advisor", &["off", "fable", "opus"]),
     ("pr", &["on", "off"]),
+    ("pr_watch", &["on", "off"]),
     ("browser", &["off", "chrome"]),
     ("worker_model", MODELS),
     ("worker_effort", EFFORTS),
@@ -176,7 +177,7 @@ impl App {
         let cur = if cur.is_empty() && (key.ends_with("_effort") && !key.starts_with("reviewer")) { "default".to_string() } else { cur };
         let cur = if cur.is_empty() && key.starts_with("reviewer_") { "worker".to_string() } else { cur };
         let cur = if cur.is_empty() && key == "lead_advisor" { "off".to_string() } else { cur };
-        let cur = if cur.is_empty() && key == "pr" { "on".to_string() } else { cur };
+        let cur = if cur.is_empty() && (key == "pr" || key == "pr_watch") { "on".to_string() } else { cur };
         let cur = if cur.is_empty() && key == "browser" { "off".to_string() } else { cur };
         let cur = if key == "archive_after" { tf_core::archive::threshold(card).map_or("off".into(), |n| n.to_string()) } else { cur };
         let new = if choices.is_empty() {
@@ -239,7 +240,7 @@ impl App {
             if v.is_empty() && *key == "lead_advisor" {
                 v = "off".into();
             }
-            if v.is_empty() && *key == "pr" {
+            if v.is_empty() && (*key == "pr" || *key == "pr_watch") {
                 v = "on".into();
             }
             if v.is_empty() && *key == "browser" {
@@ -262,6 +263,7 @@ impl App {
                 "archive_after" => "closed tasks older than this many working days leave the list",
                 "browser" => "chrome: leads drive your Chrome (one at a time; E sets it per task)",
                 "pr" => "lead opens a PR when the task changed git files",
+                "pr_watch" => "react to the PR of tasks in Review (feedback goes back to the lead)",
                 _ => "",
             };
             let sel = i == row;

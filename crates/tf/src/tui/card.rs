@@ -219,6 +219,9 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize) -> Vec<Line<'stati
     // in Review, what you need comes first (the lead's Summary, then Acceptance); the rest is dimmed
     let review = st == "review";
     section_lines(c, "Summary", &mut out, summary_line);
+    for name in ["PR status", "Review feedback"] {
+        section_lines(c, name, &mut out, |l| Line::from(format!("  {l}")));
+    }
     if review {
         section_lines(c, "Acceptance", &mut out, checkbox_line);
     }

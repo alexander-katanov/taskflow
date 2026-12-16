@@ -1,4 +1,4 @@
-//! Update check: tells the user that a newer tf release exists; never installs anything.
+//! Update check (tells the user that a newer tf release exists) and `tf update` (installs it, only on request).
 //! Source: the latest GitHub Release of `update_repo` (default: the public repo). At most one
 //! request a day per machine, in a background thread; the answer is cached in
 //! `~/.taskflow/update.json`. Network errors are silent (retry tomorrow).
@@ -130,9 +130,10 @@ pub fn info_lines(r: &Release, current: &str) -> Vec<String> {
     l.extend([
         String::new(),
         "To update (macOS arm64):".into(),
-        format!("  curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh | TF_VERSION=v{v} sh"),
+        "  tf update".into(),
         "  tf restart".into(),
         String::new(),
+        format!("Or: curl -fsSL https://raw.githubusercontent.com/{repo}/main/install.sh | TF_VERSION=v{v} sh"),
         "tf never installs anything by itself.".into(),
     ]);
     l
@@ -150,6 +151,7 @@ pub fn parse_release(json_text: &str) -> Option<Release> {
 /// Asks GitHub. With `update_repo` set: through `gh` (if installed and logged in), else a plain
 /// request to the public repo. None on any failure.
 fn fetch() -> Option<Release> {
+    crate::dispatch_events::gh_call("gh: checking for a new tf release", None, None, None, None);
     let out = match crate::stats::config_get("update_repo") {
         Some(repo) => {
             let ok = Command::new("gh").args(["auth", "status"]).stdout(Stdio::null()).stderr(Stdio::null()).status().ok()?.success();
@@ -238,6 +240,146 @@ pub fn run_cli() {
     }
 }
 
+const TARGET: &str = "aarch64-apple-darwin";
+
+/// Is this a build from source (not a release asset)?
+pub fn is_local_build(current: &str) -> bool {
+    current.contains("local build")
+}
+
+/// `tf update` refuses a local build unless `--force`.
+pub fn check_installable(current: &str, force: bool) -> Result<(), String> {
+    if is_local_build(current) && !force {
+        return Err(format!(
+            "this tf ({current}) was built from source, so a release would overwrite your own build.\nUpdate it with git pull + cargo install, or run `tf update --force` to replace it with the release anyway."
+        ));
+    }
+    Ok(())
+}
+
+/// Checks `file` against the first field of a `.sha256` file's text.
+pub fn verify_sha256(file: &std::path::Path, sha_text: &str) -> Result<(), String> {
+    let want = sha_text.split_whitespace().next().unwrap_or("").to_lowercase();
+    if want.len() != 64 || !want.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("the .sha256 file is not a sha256 checksum".into());
+    }
+    let out = Command::new("shasum").args(["-a", "256"]).arg(file).output().map_err(|e| format!("shasum is required: {e}"))?;
+    let got = String::from_utf8_lossy(&out.stdout).split_whitespace().next().unwrap_or("").to_lowercase();
+    if got != want {
+        return Err(format!("sha256 check FAILED (expected {want}, got {got}); nothing was installed"));
+    }
+    Ok(())
+}
+
+/// Replaces the binary `exe` (following symlinks, so ~/.local/bin/tf -> ~/.cargo/bin/tf replaces the
+/// target) with `new`, atomically: copy next to it, then rename over it.
+pub fn replace_binary(exe: &std::path::Path, new: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    use std::os::unix::fs::PermissionsExt;
+    let target = std::fs::canonicalize(exe).map_err(|e| format!("cannot resolve {}: {e}", exe.display()))?;
+    let tmp = target.with_file_name(format!(".tf.new.{}", std::process::id()));
+    let res = std::fs::copy(new, &tmp)
+        .and_then(|_| std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)))
+        .and_then(|_| std::fs::rename(&tmp, &target));
+    if let Err(e) = res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", target.display()));
+    }
+    let _ = Command::new("xattr").args(["-d", "com.apple.quarantine"]).arg(&target).stderr(Stdio::null()).status();
+    Ok(target)
+}
+
+fn curl_to(url: &str, out: &std::path::Path) -> Result<(), String> {
+    let ok = Command::new("curl")
+        .args(["-fsSL", "-m", "300", "-H", "User-Agent: taskflow", "-o"])
+        .arg(out)
+        .arg(url)
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if ok { Ok(()) } else { Err(format!("could not download {url}")) }
+}
+
+/// Where the release assets come from: `update_repo` (through `gh`, works for private repos) or the public repo (curl).
+#[derive(Debug, PartialEq)]
+enum Source {
+    Gh(String),
+    Public(String),
+}
+
+fn source_for(update_repo: Option<String>) -> Source {
+    match update_repo {
+        Some(r) => Source::Gh(r),
+        None => Source::Public(DEFAULT_REPO.into()),
+    }
+}
+
+fn download_assets(src: &Source, tag: &str, archive: &str, dir: &std::path::Path) -> Result<(), String> {
+    match src {
+        Source::Gh(repo) => {
+            let ok = Command::new("gh")
+                .args(["release", "download", tag, "-R", repo, "-p", archive, "-p", &format!("{archive}.sha256"), "-D"])
+                .arg(dir)
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !ok {
+                return Err(format!("could not download {archive} from {repo} with gh"));
+            }
+            std::fs::rename(dir.join(format!("{archive}.sha256")), dir.join("sum")).map_err(|e| e.to_string())
+        }
+        Source::Public(repo) => {
+            let base = format!("https://github.com/{repo}/releases/download/{tag}");
+            curl_to(&format!("{base}/{archive}"), &dir.join(archive))?;
+            curl_to(&format!("{base}/{archive}.sha256"), &dir.join("sum"))
+        }
+    }
+}
+
+fn install_latest(current: &str) -> Result<(), String> {
+    let r = fetch().ok_or("could not reach the release page (no network, or no release published yet)")?;
+    if !is_newer(&r.version, current) {
+        println!("tf is up to date (latest release {}, you have {current})", r.version);
+        return Ok(());
+    }
+    let src = source_for(crate::stats::config_get("update_repo"));
+    let tag = format!("v{}", r.version);
+    let archive = format!("tf-{tag}-{TARGET}.tar.gz");
+    let dir = std::env::temp_dir().join(format!("tf-update-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let result = (|| {
+        println!("Downloading tf {} ...", r.version);
+        download_assets(&src, &tag, &archive, &dir)?;
+        let sum = std::fs::read_to_string(dir.join("sum")).map_err(|e| e.to_string())?;
+        verify_sha256(&dir.join(&archive), &sum)?;
+        println!("sha256 ok");
+        let ok = Command::new("tar").arg("-xzf").arg(dir.join(&archive)).arg("-C").arg(&dir).arg("tf").status().map(|s| s.success()).unwrap_or(false);
+        if !ok {
+            return Err(format!("could not unpack {archive}"));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        replace_binary(&exe, &dir.join("tf"))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    let target = result?;
+    println!("Installed {}", target.display());
+    println!("tf {} -> {}", current.split_whitespace().next().unwrap_or(current), r.version);
+    println!("Run `tf restart` to switch the dispatcher and session server to the new version.");
+    Ok(())
+}
+
+/// `tf update`: install the latest release; `--check`: only say whether there is one.
+pub fn run_update(check: bool, force: bool) -> Result<(), String> {
+    if check {
+        run_cli();
+        return Ok(());
+    }
+    check_installable(current(), force)?;
+    install_latest(current())
+}
+
 /// ` (0.1.1 available)` for `tf -V`, or "".
 pub fn version_suffix() -> String {
     available().map(|r| format!(" ({} available)", r.version)).unwrap_or_default()
@@ -266,6 +408,44 @@ mod tests {
     }
 
     #[test]
+    fn download_source_follows_update_repo() {
+        assert_eq!(source_for(None), Source::Public(DEFAULT_REPO.into()));
+        assert_eq!(source_for(Some("me/private".into())), Source::Gh("me/private".into()));
+    }
+
+    #[test]
+    fn local_build_refused_without_force() {
+        let local = "0.1.1 + 2 commits (local build, abc1234)";
+        assert!(check_installable(local, false).unwrap_err().contains("built from source"));
+        assert!(check_installable(local, true).is_ok());
+        assert!(check_installable("0.1.1", false).is_ok());
+    }
+
+    #[test]
+    fn sha256_match_and_mismatch() {
+        let dir = std::env::temp_dir().join(format!("tf-sha-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.bin");
+        std::fs::write(&f, b"hello\n").unwrap();
+        // sha256 of "hello\n"
+        let good = "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03  a.bin";
+        assert!(verify_sha256(&f, good).is_ok());
+        let bad = format!("{}  a.bin", "0".repeat(64));
+        assert!(verify_sha256(&f, &bad).unwrap_err().contains("FAILED"));
+        assert!(verify_sha256(&f, "nonsense").is_err());
+        // replace follows a symlink and replaces its target
+        let real = dir.join("real");
+        let link = dir.join("link");
+        std::fs::write(&real, b"old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        replace_binary(&link, &f).unwrap();
+        assert_eq!(std::fs::read(&real).unwrap(), b"hello\n");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn parses_release_json() {
         let r = parse_release(r#"{"tag_name":"v0.1.1","html_url":"https://x/y","name":"Fixes"}"#).unwrap();
         assert_eq!((r.version.as_str(), r.url.as_str(), r.title.as_str()), ("0.1.1", "https://x/y", "Fixes"));
@@ -278,7 +458,7 @@ mod tests {
         let t = banner_text(&rel("0.1.1"), "0.1.0 (local build)");
         assert_eq!(t, "⬆ tf 0.1.1 is out (you have 0.1.0) — U: how to update");
         let i = info_lines(&rel("0.1.1"), "0.1.0").join("\n");
-        assert!(i.contains("https://example.test/r") && i.contains("install.sh") && i.contains("TF_VERSION=v0.1.1") && i.contains("tf restart"));
+        assert!(i.contains("https://example.test/r") && i.contains("tf update") && i.contains("install.sh") && i.contains("TF_VERSION=v0.1.1") && i.contains("tf restart"));
         assert!(!i.contains("gh release"));
     }
 

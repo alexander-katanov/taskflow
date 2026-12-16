@@ -2,9 +2,18 @@ name: Release
 
 # Builds tf for macOS arm64 and publishes a GitHub Release when a tag vX.Y.Z is pushed.
 # The tag comes with the exported release commit; its message is used as the release notes.
+# Manual run (Actions → Release → Run workflow) with the `tag` input: use it when the tag push did not
+# start a build or the build was cancelled. Runner: repo variable RUNNER_LABEL (Settings → Variables)
+# overrides the default macos-15, e.g. macos-latest, when that queue is stuck.
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release (vX.Y.Z)
+        type: string
+        required: true
 
 permissions:
   contents: write
@@ -14,11 +23,15 @@ env:
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: ${{ vars.RUNNER_LABEL || 'macos-15' }}
+    timeout-minutes: 45
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Check the tag against Cargo.toml
         run: |
@@ -28,8 +41,8 @@ jobs:
             in_pkg && /^[[:space:]]*version[[:space:]]*=/ {
               v = $0; sub(/^[^"]*"/, "", v); sub(/".*$/, "", v); print v; exit
             }' Cargo.toml)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match the version in Cargo.toml ($version)"; exit 1
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match the version in Cargo.toml ($version)"; exit 1
           fi
 
       - name: Add Rust target
@@ -37,13 +50,13 @@ jobs:
 
       - name: Build
         env:
-          TF_VERSION: ${{ github.ref_name }}
+          TF_VERSION: ${{ env.TAG }}
         run: cargo build --release --locked -p tf --target "$TARGET"
 
       - name: Pack
         run: |
           set -euo pipefail
-          archive="tf-${GITHUB_REF_NAME}-${TARGET}.tar.gz"
+          archive="tf-${TAG}-${TARGET}.tar.gz"
           mkdir -p dist
           tar -czf "dist/$archive" -C "target/$TARGET/release" tf
           (cd dist && shasum -a 256 "$archive" > "$archive.sha256")
@@ -51,12 +64,12 @@ jobs:
 
       - name: Release notes
         run: |
-          git fetch --force origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
-          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" | sed '1{/^taskflow v/d;}' | sed '/./,$!d' > notes.md
-          if [ ! -s notes.md ]; then echo "Release $GITHUB_REF_NAME" > notes.md; fi
+          git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
+          git tag -l --format='%(contents)' "$TAG" | sed '1{/^taskflow v/d;}' | sed '/./,$!d' > notes.md
+          if [ ! -s notes.md ]; then echo "Release $TAG" > notes.md; fi
           cat notes.md
 
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --notes-file notes.md --verify-tag
+        run: gh release create "$TAG" dist/* --title "$TAG" --notes-file notes.md --verify-tag

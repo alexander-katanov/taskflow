@@ -16,7 +16,7 @@ impl App {
             .sel_sess
             .clone()
             .or_else(|| self.last_sess.get(&project).cloned())
-            .filter(|n| self.rows.iter().any(|r| matches!(r, Row::Session(s) if s == n) || matches!(r, Row::Terminal(s) if session::term_key(s) == *n)))
+            .filter(|n| self.rows.iter().any(|r| is_sess_row(r, n)))
             .unwrap_or_else(|| session::MAIN.to_string());
         self.open_session_named(&name);
     }
@@ -71,6 +71,9 @@ impl App {
     }
 
     pub(super) fn open_session_named(&mut self, name: &str) {
+        if name == DISP_KEY {
+            return self.show_dispatcher();
+        }
         let Some(project) = self.spaces.get(self.cur).map(|s| s.project.name.clone()) else {
             self.no_project();
             return;
@@ -211,6 +214,9 @@ impl App {
     /// seconds, i.e. is probably mid-turn). A session that isn't running has nothing to restart.
     pub(super) fn restart_selected_session(&mut self) {
         let Some(name) = self.sel_sess.clone() else { return };
+        if name == DISP_KEY {
+            return self.dispatcher_action();
+        }
         if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
             return self.restart_terminal(t);
         }
@@ -228,7 +234,7 @@ impl App {
             ));
             return;
         }
-        let busy = session::now_ms().saturating_sub(s.last_output) < session::BUSY_MS;
+        let busy = s.is_busy();
         if busy {
             self.input = Some(Input::new(
                 InputKind::Confirm(name.clone(), Action::RestartSession),
@@ -244,7 +250,7 @@ impl App {
     /// keep it (anything else).
     pub(super) fn copy_session_command(&mut self) {
         let Some(name) = self.sel_sess.clone() else { return };
-        if name.starts_with(session::TERM_PREFIX) {
+        if name.starts_with(session::TERM_PREFIX) || name == DISP_KEY {
             return;
         }
         let Some(project) = self.cur_project() else { return };
@@ -305,6 +311,8 @@ impl App {
         let shown = self.sess.as_ref().map(|a| (a.project.clone(), a.name.clone()));
         let mut out = vec![];
         let mut failed = false;
+        let mut skipped = false;
+        self.skipped_busy.clear();
         if self.outdated.contains(&"dispatcher") {
             match crate::restart::restart_dispatcher_now() {
                 Ok(l) => out.push(l),
@@ -317,7 +325,13 @@ impl App {
         if self.outdated.contains(&"sessions") {
             self.sess = None;
             match crate::restart::restart_server_now(force) {
-                Ok(l) => out.push(l),
+                Ok(l) => {
+                    if crate::restart::is_skipped(&l) {
+                        skipped = true;
+                        self.skipped_busy = crate::restart::skipped_busy(&l);
+                    }
+                    out.push(l);
+                }
                 Err(e) => {
                     failed = true;
                     out.push(format!("session server FAILED: {e:#}"));
@@ -331,7 +345,7 @@ impl App {
         }
         out.push("reopen this TUI to run the new build".into());
         self.repaint = true;
-        self.flash(out.join(" · "), failed);
+        self.flash(out.join(" · "), failed || skipped);
         self.refresh();
     }
 
@@ -377,6 +391,10 @@ impl App {
     /// x: closes the selected extra session (asks first if it is running).
     pub(super) fn close_selected_session(&mut self) {
         let Some(name) = self.sel_sess.clone() else { return };
+        if name == DISP_KEY {
+            self.flash("the dispatcher can't be closed", true);
+            return;
+        }
         if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
             if self.is_live(&self.cur_project().unwrap_or_default(), &name) {
                 self.input = Some(Input::new(
@@ -463,6 +481,10 @@ impl App {
     /// R: asks for a new name for the selected extra session.
     pub(super) fn rename_selected_session(&mut self) {
         let Some(name) = self.sel_sess.clone() else { return };
+        if name == DISP_KEY {
+            self.flash("the dispatcher can't be renamed", true);
+            return;
+        }
         if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
             self.open_input(InputKind::RenameTerminal(t.to_string()), format!("Rename terminal '{t}' — new name"));
             if let Some(inp) = self.input.as_mut() {
@@ -654,6 +676,8 @@ pub(super) const TERM_BTNS: usize = 9;
 /// the add button at the right end of the SESSIONS header
 pub(super) const ADD_BTN: &str = "[+]";
 /// width of a session row's mark column (unseen dot, live dot)
+/// width of the dispatcher row's button end (" restart ")
+pub(super) const DISP_BTN: usize = 9;
 pub(super) const SESS_MARK: usize = 3;
 /// width of the " ⧉  ↻  ✎  ✕ " buttons at the right edge of an extra session row
 pub(super) const SESS_BTNS: usize = 12;
@@ -666,6 +690,8 @@ pub(super) enum SessBtn {
     Restart,
     Rename,
     Close,
+    /// the button end of the dispatcher row (start / restart, when it has one)
+    Dispatcher,
 }
 
 /// Cuts a name to `room` cells, ending with … when it doesn't fit.
@@ -759,6 +785,7 @@ pub(super) fn session_button(row: &Row, w: usize, col: usize) -> Option<SessBtn>
             6..=8 => Some(SessBtn::Restart),
             _ => None,
         },
+        Row::Dispatcher if from_end < DISP_BTN => Some(SessBtn::Dispatcher),
         Row::Session(n) => match from_end {
             0..=1 if n != session::MAIN => Some(SessBtn::Close),
             2..=4 if n != session::MAIN => Some(SessBtn::Rename),
@@ -770,9 +797,112 @@ pub(super) fn session_button(row: &Row, w: usize, col: usize) -> Option<SessBtn>
     }
 }
 
+/// The pinned dispatcher row: status dot, name, and the button when it has one (start / restart).
+pub(super) fn dispatcher_line(w: usize, dot: Dot) -> Line<'static> {
+    let (mark, color) = match dot {
+        Dot::Running => ("◉ ", Color::Green),
+        Dot::Stopped => ("○ ", Color::Red),
+        Dot::OldBuild => ("◉ ", Color::Yellow),
+    };
+    let label = match dot {
+        Dot::OldBuild => " (old build)",
+        Dot::Stopped => " (stopped)",
+        Dot::Running => "",
+    };
+    let room = w.saturating_sub(4 + DISP_BTN);
+    let name = truncate_name(&format!("dispatcher{label}"), room);
+    let pad = room.saturating_sub(name.chars().count());
+    let btn = match dispatch_events::action(dot) {
+        Some(DispAction::Start) => " start   ",
+        Some(DispAction::Restart) => " restart ",
+        None => "         ",
+    };
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(mark, Style::new().fg(color)),
+        Span::raw(name),
+        Span::raw(" ".repeat(pad + 1)),
+        Span::styled(btn, Style::new().fg(Color::Black).bg(if dot == Dot::Stopped { Color::Green } else { Color::Yellow })),
+    ])
+}
+
+impl App {
+    pub(super) fn disp_dot(&self) -> Dot {
+        dispatch_events::dot(self.daemon_on, self.outdated.contains(&"dispatcher"))
+    }
+
+    /// Shows the dispatcher's live log in the right pane (read-only; no process behind it).
+    pub(super) fn show_dispatcher(&mut self) {
+        if self.view == View::Session {
+            self.hide_session();
+        }
+        self.sel_sess = Some(DISP_KEY.to_string());
+        self.view = View::Dispatcher;
+        self.follow = true;
+    }
+
+    /// The row's button: start when stopped, restart on an old build, nothing otherwise.
+    pub(super) fn dispatcher_action(&mut self) {
+        match dispatch_events::action(self.disp_dot()) {
+            Some(DispAction::Start) => self.dispatcher_on(),
+            Some(DispAction::Restart) => match crate::restart::restart_dispatcher_now() {
+                Ok(l) => {
+                    self.flash(l, false);
+                    self.refresh();
+                }
+                Err(e) => self.flash(format!("dispatcher: {e:#}"), true),
+            },
+            None => {}
+        }
+    }
+
+    /// The right pane for the dispatcher: header, then the events, newest at the bottom.
+    pub(super) fn draw_dispatcher(&mut self, f: &mut Frame, area: Rect) {
+        let now = crate::phase::now();
+        let dot = self.disp_dot();
+        let st = dispatch_events::read_status();
+        let mut lines: Vec<Line> = dispatch_events::header(st.as_ref(), dot != Dot::Stopped, &dispatch_events::read_gh(), now)
+            .into_iter()
+            .map(|l| Line::styled(l, Style::new().fg(Color::Cyan)))
+            .collect();
+        if dot == Dot::OldBuild {
+            lines.push(Line::styled("runs an older build than the installed tf: use the restart button", Style::new().fg(Color::Yellow)));
+        }
+        lines.push(Line::raw(""));
+        let ev = dispatch_events::tail(300);
+        if ev.is_empty() {
+            lines.push(Line::styled("no events yet", Style::new().fg(Color::DarkGray)));
+        }
+        let w = area.width.saturating_sub(2).max(10) as usize;
+        for e in &ev {
+            let color = match e.kind.as_str() {
+                "error" => Color::Red,
+                "limit" => Color::Yellow,
+                "gh" => Color::Cyan,
+                _ => Color::Reset,
+            };
+            let text = dispatch_events::event_line(e);
+            let chars: Vec<char> = text.chars().collect();
+            for (i, ch) in chars.chunks(w).enumerate() {
+                let s: String = if i == 0 { ch.iter().collect() } else { format!("          {}", ch.iter().collect::<String>()) };
+                lines.push(Line::styled(s, Style::new().fg(color)));
+            }
+        }
+        let h = area.height.saturating_sub(2);
+        self.pane_lines = lines.len();
+        self.pane_height = h;
+        if self.follow {
+            self.scroll = max_scroll(lines.len(), h, true) as u16;
+        }
+        let title = format!(" dispatcher · {} · read-only ", dispatch_events::dot_label(dot));
+        let p = Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(title)).scroll((self.scroll, 0));
+        f.render_widget(p, area);
+    }
+}
+
 /// SESSIONS group of the left pane: `main` always, then the extra sessions in file order.
 pub(super) fn session_rows(extras: &[String]) -> Vec<Row> {
-    let mut rows = vec![Row::Header(SESSIONS_HEADER.into()), Row::Session(session::MAIN.into())];
+    let mut rows = vec![Row::Header(SESSIONS_HEADER.into()), Row::Dispatcher, Row::Session(session::MAIN.into())];
     rows.extend(extras.iter().map(|n| Row::Session(n.clone())));
     rows
 }

@@ -409,11 +409,58 @@ fn sessions_group_lists_main_first_then_extras_in_order() {
         .map(|r| match r {
             Row::Header(h) => format!("H:{h}"),
             Row::Session(n) => format!("S:{n}"),
+            Row::Dispatcher => "D".into(),
             _ => "?".into(),
         })
         .collect();
-    assert_eq!(text, ["H:SESSIONS", "S:main", "S:research", "S:session 2"]);
-    assert_eq!(session_rows(&[]).len(), 2, "main is always there");
+    assert_eq!(text, ["H:SESSIONS", "D", "S:main", "S:research", "S:session 2"]);
+    assert_eq!(session_rows(&[]).len(), 3, "the dispatcher and main are always there");
+}
+
+fn line_text(l: &Line) -> String {
+    l.spans.iter().map(|s| s.content.as_ref()).collect()
+}
+
+#[test]
+fn dispatcher_row_shows_state_and_a_button_only_when_it_makes_sense() {
+    let running = line_text(&dispatcher_line(W, Dot::Running));
+    let stopped = line_text(&dispatcher_line(W, Dot::Stopped));
+    let old = line_text(&dispatcher_line(W, Dot::OldBuild));
+    assert!(running.contains("dispatcher") && !running.contains("start") && !running.contains("restart"));
+    assert!(stopped.contains("stopped") && stopped.trim_end().ends_with("start"));
+    assert!(old.contains("old build") && old.trim_end().ends_with("restart"));
+    for l in [&running, &stopped, &old] {
+        assert_eq!(l.chars().count(), W, "fills the row: {l:?}");
+    }
+    assert_eq!(session_button(&Row::Dispatcher, W, W - 1), Some(SessBtn::Dispatcher));
+    assert_eq!(session_button(&Row::Dispatcher, W, 2), None);
+}
+
+#[test]
+fn dispatcher_row_opens_a_read_only_view_and_cannot_be_closed_or_renamed() {
+    let mut app = app_with_sessions();
+    app.daemon_on = true;
+    app.outdated.clear();
+    // rows: T-1, T-2, header, dispatcher
+    click(&mut app, 3, 1 + 3);
+    assert_eq!(app.view, View::Dispatcher);
+    assert_eq!(app.sel_sess.as_deref(), Some(DISP_KEY));
+    assert!(app.sess.is_none(), "no process behind it");
+    app.close_selected_session();
+    app.rename_selected_session();
+    assert!(app.input.is_none());
+    assert_eq!(app.sel_sess.as_deref(), Some(DISP_KEY), "still there");
+    // running and current: the button end only opens the view
+    click(&mut app, 1 + (W - 1) as u16, 1 + 3);
+    assert_eq!(app.view, View::Dispatcher);
+    // it draws: header + empty/real events
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
+    t.draw(|f| app.draw_dispatcher(f, f.area())).unwrap();
+    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("read-only") && s.contains("gh:"), "{s}");
+    // moving to a task leaves the view
+    app.move_sel(1);
+    assert_eq!(app.view, View::Card);
 }
 
 fn test_project(name: &str, front: &str) -> Project {
@@ -849,7 +896,7 @@ fn pick_popup_draws() {
 #[test]
 fn rename_button_opens_a_prefilled_prompt_and_close_asks_for_a_live_session() {
     let mut app = app_with_sessions();
-    let research_y = 1 + 4;
+    let research_y = 1 + 5;
     click(&mut app, 1 + (W - 4) as u16, research_y);
     let inp = app.input.as_ref().expect("rename prompt");
     assert!(matches!(&inp.kind, InputKind::RenameSession(n) if n == "research"));

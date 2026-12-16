@@ -1,11 +1,14 @@
 mod auto;
 mod browser;
 mod daemon;
+mod dispatch_events;
 mod diag;
+mod escalate;
 mod limit;
 mod ops;
 mod origin;
 mod phase;
+mod prwatch;
 mod restart;
 mod run;
 mod session;
@@ -126,7 +129,10 @@ enum Cmd {
     Todo { ids: Vec<String> },
     /// Pause: a running lead stops at a safe point, then the task goes to Backlog (resume: tf todo)
     Pause { ids: Vec<String> },
-    /// Change status: tf mv T-1 review [--note "…"]
+    /// Change status: tf mv T-1 review [--note "…"]. Targets: backlog, todo, in_progress, needs_input,
+    /// impediment, review, done, failed, cancelled (case-insensitive; "In progress" works); also
+    /// accept, reject, close, pause, reopen. Uses the same rules as `tf todo/pause/accept/reject/close/reopen`.
+    #[command(visible_alias = "move")]
     Mv {
         id: String,
         status: String,
@@ -221,6 +227,15 @@ enum Cmd {
     },
     /// Check now whether a newer tf release exists (also done once a day in the background)
     UpdateCheck,
+    /// Install the latest release (checks its sha256, replaces this binary); then run `tf restart`
+    Update {
+        /// Only check whether a newer release exists
+        #[arg(long)]
+        check: bool,
+        /// Replace a build made from source
+        #[arg(long)]
+        force: bool,
+    },
     /// After installing a new tf: restart the dispatcher and the session server so they run it
     Restart {
         /// Only print what would be done
@@ -481,6 +496,13 @@ fn run() -> Result<()> {
         Some(Cmd::Run { .. }) => "run",
         _ => "cli",
     });
+    // plain CLI commands die quietly on a closed pipe (`tf ls | head`) instead of panicking in println!;
+    // the long-lived processes (daemon, server, run, TUI) keep SIGPIPE ignored
+    if !matches!(&cli.cmd, Some(Cmd::Daemon { .. } | Cmd::Server | Cmd::Run { .. }))
+        && !(cli.cmd.is_none() && std::io::IsTerminal::is_terminal(&std::io::stdout()))
+    {
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    }
     let Some(cmd) = &cli.cmd else {
         use std::io::IsTerminal;
         if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
@@ -593,12 +615,7 @@ fn run() -> Result<()> {
         }
         Cmd::Mv { id, status, note, force } => {
             let mut t = tracker(&cli)?;
-            if status == "cancelled" && !*force {
-                println!("{}", ops::close(&mut t, id, note.as_deref(), &who)?);
-                return Ok(());
-            }
-            let id = change_status(&mut t, id, status, &who, note.as_deref(), *force)?;
-            println!("{id} → {}", model::label(status));
+            println!("{}", ops::mv(&mut t, id, status, &who, note.as_deref(), *force)?);
         }
         Cmd::Ask { id, question } => {
             let mut t = tracker(&cli)?;
@@ -728,6 +745,7 @@ fn run() -> Result<()> {
             run::RunOpts { deliver: *deliver, force: *force, model: model.clone(), dry_run: *dry_run, quiet: *quiet, fresh: *fresh },
         )?,
         Cmd::UpdateCheck => update::run_cli(),
+        Cmd::Update { check, force } => update::run_update(*check, *force).map_err(|e| anyhow::anyhow!(e))?,
         Cmd::Restart { dry_run, force } => restart::run(*dry_run, *force)?,
         Cmd::Daemon { action } => match action {
             DaemonCmd::Run => daemon::run_forever()?,
