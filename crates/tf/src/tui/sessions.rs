@@ -817,12 +817,16 @@ pub(super) fn dispatcher_line(w: usize, dot: Dot) -> Line<'static> {
         Some(DispAction::Restart) => " restart ",
         None => "         ",
     };
+    let btn_style = match dispatch_events::action(dot) {
+        None => Style::new(),
+        Some(_) => Style::new().fg(Color::Black).bg(if dot == Dot::Stopped { Color::Green } else { Color::Yellow }),
+    };
     Line::from(vec![
         Span::raw(" "),
         Span::styled(mark, Style::new().fg(color)),
         Span::raw(name),
         Span::raw(" ".repeat(pad + 1)),
-        Span::styled(btn, Style::new().fg(Color::Black).bg(if dot == Dot::Stopped { Color::Green } else { Color::Yellow })),
+        Span::styled(btn, btn_style),
     ])
 }
 
@@ -869,11 +873,14 @@ impl App {
             lines.push(Line::styled("runs an older build than the installed tf: use the restart button", Style::new().fg(Color::Yellow)));
         }
         lines.push(Line::raw(""));
-        let ev = dispatch_events::tail(300);
+        let cur = self.spaces.get(self.cur).map(|s| s.project.name.clone()).unwrap_or_default();
+        let ev = dispatch_events::filter_events(dispatch_events::tail(300), self.disp_filter, &cur);
         if ev.is_empty() {
             lines.push(Line::styled("no events yet", Style::new().fg(Color::DarkGray)));
         }
         let w = area.width.saturating_sub(2).max(10) as usize;
+        let pw = dispatch_events::project_col_width(&ev);
+        let indent = " ".repeat(dispatch_events::CLOCK_COLS + if pw > 0 { pw + 2 } else { 0 });
         for e in &ev {
             let color = match e.kind.as_str() {
                 "error" => Color::Red,
@@ -881,11 +888,25 @@ impl App {
                 "gh" => Color::Cyan,
                 _ => Color::Reset,
             };
-            let text = dispatch_events::event_line(e);
+            let text = dispatch_events::event_line(e, pw);
             let chars: Vec<char> = text.chars().collect();
+            let (c0, c1) = (dispatch_events::CLOCK_COLS, dispatch_events::CLOCK_COLS + if pw > 0 { pw + 2 } else { 0 });
             for (i, ch) in chars.chunks(w).enumerate() {
-                let s: String = if i == 0 { ch.iter().collect() } else { format!("          {}", ch.iter().collect::<String>()) };
-                lines.push(Line::styled(s, Style::new().fg(color)));
+                if i > 0 {
+                    // the wrapped part is indented under the text; the chunk is `w` wide, so cut it to fit
+                    let s: String = ch.iter().collect();
+                    lines.push(Line::styled(format!("{indent}{s}"), Style::new().fg(color)));
+                } else if pw > 0 && ch.len() >= c1 {
+                    // first line: the project name gets its own (dim) colour
+                    let part = |a: usize, b: usize| ch[a..b].iter().collect::<String>();
+                    lines.push(Line::from(vec![
+                        Span::styled(part(0, c0), Style::new().fg(color)),
+                        Span::styled(part(c0, c1), Style::new().fg(Color::DarkGray)),
+                        Span::styled(part(c1, ch.len()), Style::new().fg(color)),
+                    ]));
+                } else {
+                    lines.push(Line::styled(ch.iter().collect::<String>(), Style::new().fg(color)));
+                }
             }
         }
         let h = area.height.saturating_sub(2);
@@ -894,7 +915,7 @@ impl App {
         if self.follow {
             self.scroll = max_scroll(lines.len(), h, true) as u16;
         }
-        let title = format!(" dispatcher · {} · read-only ", dispatch_events::dot_label(dot));
+        let title = format!(" dispatcher · {} · filter: {} ", dispatch_events::dot_label(dot), self.disp_filter.label(&cur));
         let p = Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(title)).scroll((self.scroll, 0));
         f.render_widget(p, area);
     }

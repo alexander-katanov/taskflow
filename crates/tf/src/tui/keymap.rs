@@ -140,6 +140,7 @@ pub(super) const KEYS: &[Key] = &[
     key(Task, "o", "o", "open author", "open the session that created the task (also: click the author line on the card)").button(),
     // ---- sessions list
     key(Sessions, "enter", "", "open", "open the selected session in the right pane").bar(1),
+    key(Sessions, "f", "f", "log filter", "dispatcher log: cycle all → this project → important only (saved)"),
     key(Sessions, "N", "N", "new session", "start an extra named session (also: the [+] button)").button(),
     key(Sessions, "T", "T", "new terminal", "start a plain shell terminal of the project (also: the [+] in TERMINALS)").button(),
     key(Sessions, "R", "R", "rename", "rename the selected session (also: ✎)").button(),

@@ -40,9 +40,9 @@ pub fn daemon_build() -> Option<String> {
     fs::read_to_string(build_file()).ok().map(|s| s.trim().to_string())
 }
 
-/// Is a dispatcher running from another build than this tf? (A record-less one counts as older.)
+/// Is a dispatcher running from another build than the installed tf? (A record-less one counts as older.)
 pub fn daemon_outdated() -> bool {
-    daemon_pid().is_some() && daemon_build().as_deref() != Some(env!("TF_VERSION"))
+    daemon_pid().is_some() && daemon_build().as_deref() != Some(crate::restart::installed_build().as_str())
 }
 
 pub fn daemon_pid() -> Option<u32> {
@@ -87,13 +87,24 @@ struct Dispatcher {
     pr_busy: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-pub fn run_forever() -> Result<()> {
-    if let Some(pid) = daemon_pid() {
-        if pid != std::process::id() {
-            bail!("tf daemon is already running (pid {pid})");
-        }
+/// Takes an exclusive lock on `tfd.lock` for the life of the process. False: another dispatcher holds it.
+fn take_lock() -> Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(store::home().join("tfd.lock"))?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Ok(false);
     }
+    std::mem::forget(f); // keeps the lock until the process ends
+    Ok(true)
+}
+
+pub fn run_forever() -> Result<()> {
     fs::create_dir_all(store::home())?;
+    // Several `tf` calls can start a dispatcher at once. Only the one that gets the lock goes on;
+    // the others exit silently (the check of the pid file alone is not atomic).
+    if !take_lock()? {
+        return Ok(());
+    }
     // build first: whoever sees the new pid can rely on the build record
     fs::write(build_file(), format!("{}\n", env!("TF_VERSION")))?;
     fs::write(pid_file(), format!("{}\n", std::process::id()))?;

@@ -457,7 +457,7 @@ fn dispatcher_row_opens_a_read_only_view_and_cannot_be_closed_or_renamed() {
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     t.draw(|f| app.draw_dispatcher(f, f.area())).unwrap();
     let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-    assert!(s.contains("read-only") && s.contains("gh:"), "{s}");
+    assert!(s.contains("filter: all") && s.contains("gh:"), "{s}");
     // moving to a task leaves the view
     app.move_sel(1);
     assert_eq!(app.view, View::Card);
@@ -1345,4 +1345,45 @@ fn confirm_box_is_loud_yellow() {
     let st = buf[cell].style();
     assert_eq!(st.bg, Some(ratatui::style::Color::Yellow));
     assert!(st.add_modifier.contains(ratatui::style::Modifier::BOLD));
+}
+
+#[test]
+fn spaces_window_keeps_current_visible() {
+    // 11 projects, 8 visible rows
+    assert_eq!(spaces_window(0, 0, 11, 8), 0);
+    assert_eq!(spaces_window(10, 0, 11, 8), 3);
+    assert_eq!(spaces_window(2, 3, 11, 8), 2);
+    assert_eq!(spaces_window(5, 3, 11, 8), 3);
+    assert_eq!(spaces_window(4, 9, 11, 8), 3, "offset is clamped");
+    assert_eq!(spaces_window(1, 5, 5, 8), 0, "short list never scrolls");
+}
+
+#[test]
+fn space_click_row_maps_through_the_offset() {
+    assert_eq!(space_at(0, 3, 11), Some(3));
+    assert_eq!(space_at(7, 3, 11), Some(10));
+    assert_eq!(space_at(8, 3, 11), None);
+    assert_eq!(space_at(2, 0, 2), None);
+}
+
+#[test]
+fn dispatcher_padding_has_no_background_without_an_action() {
+    let l = dispatcher_line(30, Dot::Running);
+    assert!(l.spans.iter().all(|s| s.style.bg.is_none()));
+    let l = dispatcher_line(30, Dot::Stopped);
+    assert!(l.spans.iter().any(|s| s.style.bg == Some(Color::Green)));
+}
+
+#[test]
+fn dispatcher_view_scrolls_up_and_releases_follow() {
+    let mut app = app_with_sessions();
+    app.view = View::Dispatcher;
+    app.follow = true;
+    app.pane_lines = 100;
+    app.pane_height = 20;
+    app.scroll = 80;
+    app.scroll_by(-3);
+    assert_eq!((app.scroll, app.follow), (77, false));
+    app.scroll_by(10);
+    assert_eq!((app.scroll, app.follow), (80, true), "back at the bottom: follow again");
 }

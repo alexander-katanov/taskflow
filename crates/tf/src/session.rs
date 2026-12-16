@@ -1434,9 +1434,9 @@ impl ServerInfo {
         Some(ServerInfo { proto: t.trim().parse().ok()?, build: None, started: 0 })
     }
 
-    /// Is the server from another build than this tf?
+    /// Is the server from another build than the installed tf?
     pub fn outdated(&self) -> bool {
-        self.build.as_deref() != Some(env!("TF_VERSION"))
+        self.build.as_deref() != Some(crate::restart::installed_build().as_str())
     }
 
     /// The line shown to the user (TUI and CLI).

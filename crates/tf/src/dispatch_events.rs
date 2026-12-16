@@ -268,9 +268,79 @@ pub fn header(st: Option<&Status>, running: bool, gh: &Gh, now: u64) -> Vec<Stri
     v
 }
 
-/// One event as a line: "17:42:10  started lead for T-12".
-pub fn event_line(e: &Event) -> String {
-    format!("{}  {}", clock_secs(e.ts), e.text)
+/// Longest the project column gets.
+pub const PROJECT_COL_MAX: usize = 12;
+/// Width of "17:42:10  " before the project column.
+pub const CLOCK_COLS: usize = 10;
+
+/// Width of the project column for these events: the longest project name, at most
+/// PROJECT_COL_MAX; 0 when none of them has a project (no column then).
+pub fn project_col_width(ev: &[Event]) -> usize {
+    ev.iter().filter_map(|e| e.project.as_deref()).map(|p| p.chars().count()).max().unwrap_or(0).min(PROJECT_COL_MAX)
+}
+
+/// The project cell of a line: the name cut / padded to `pw` plus two spaces ("" when pw is 0).
+pub fn project_cell(e: &Event, pw: usize) -> String {
+    if pw == 0 {
+        return String::new();
+    }
+    let p: String = e.project.as_deref().unwrap_or("").chars().take(pw).collect();
+    format!("{p:<pw$}  ")
+}
+
+/// One event as a line: "17:42:10  atlas  started lead for T-12". `pw` is the project column
+/// width (see project_col_width); events without a project leave it blank.
+pub fn event_line(e: &Event, pw: usize) -> String {
+    format!("{}  {}{}", clock_secs(e.ts), project_cell(e, pw), e.text)
+}
+
+/// Which events the dispatcher view shows; `f` cycles through them.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum LogFilter {
+    #[default]
+    All,
+    /// the current project, plus events without a project
+    Project,
+    /// errors, limits, leads and status changes: no gh and pr lines
+    Important,
+}
+
+impl LogFilter {
+    pub fn next(self) -> LogFilter {
+        match self {
+            LogFilter::All => LogFilter::Project,
+            LogFilter::Project => LogFilter::Important,
+            LogFilter::Important => LogFilter::All,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            LogFilter::All => "all",
+            LogFilter::Project => "project",
+            LogFilter::Important => "important",
+        }
+    }
+    pub fn from_name(s: &str) -> LogFilter {
+        [LogFilter::All, LogFilter::Project, LogFilter::Important].into_iter().find(|f| f.name() == s.trim()).unwrap_or_default()
+    }
+    /// For the pane title: "all", the project's name, or "important".
+    pub fn label(self, project: &str) -> String {
+        match self {
+            LogFilter::Project if !project.is_empty() => project.to_string(),
+            f => f.name().to_string(),
+        }
+    }
+    pub fn keeps(self, e: &Event, project: &str) -> bool {
+        match self {
+            LogFilter::All => true,
+            LogFilter::Project => e.project.as_deref().is_none_or(|p| p == project),
+            LogFilter::Important => !matches!(e.kind.as_str(), "gh" | "pr"),
+        }
+    }
+}
+
+pub fn filter_events(ev: Vec<Event>, f: LogFilter, project: &str) -> Vec<Event> {
+    ev.into_iter().filter(|e| f.keeps(e, project)).collect()
 }
 
 fn clock_secs(ts: u64) -> String {
@@ -343,6 +413,44 @@ mod tests {
         assert_eq!(h[2], "gh: 2 requests this hour · 4990 remaining");
         let h = header(None, false, &Gh::default(), 10);
         assert_eq!(h, vec!["not running", "gh: 0 requests this hour · remaining unknown"]);
+    }
+
+    fn ev(kind: &str, project: Option<&str>, text: &str) -> Event {
+        Event { ts: 0, kind: kind.into(), project: project.map(String::from), text: text.into(), ..Default::default() }
+    }
+
+    #[test]
+    fn event_line_has_a_project_column_only_when_asked() {
+        let a = ev("lead", Some("atlas"), "started lead for T-105");
+        let b = ev("system", None, "dispatcher started");
+        let c = ev("lead", Some("a-very-long-project-name"), "x");
+        assert_eq!(project_col_width(&[a.clone(), b.clone(), c.clone()]), 12);
+        assert_eq!(project_col_width(&[b.clone()]), 0);
+        assert!(event_line(&a, 7).ends_with("  atlas    started lead for T-105"));
+        assert!(event_line(&b, 7).ends_with(&format!("  {}  dispatcher started", " ".repeat(7))));
+        assert!(event_line(&c, 12).ends_with("  a-very-long-  x"));
+        assert!(event_line(&b, 0).ends_with("  dispatcher started") && !event_line(&b, 0).ends_with("   dispatcher started"));
+    }
+
+    #[test]
+    fn filters_over_a_mixed_list() {
+        let list = vec![
+            ev("system", None, "started"),
+            ev("lead", Some("a"), "lead a"),
+            ev("lead", Some("b"), "lead b"),
+            ev("gh", None, "gh call"),
+            ev("gh", Some("a"), "pr a"),
+            ev("error", None, "boom"),
+            ev("limit", None, "limit"),
+        ];
+        let texts = |f| filter_events(list.clone(), f, "a").into_iter().map(|e| e.text).collect::<Vec<_>>();
+        assert_eq!(texts(LogFilter::All).len(), 7);
+        assert_eq!(texts(LogFilter::Project), ["started", "lead a", "gh call", "pr a", "boom", "limit"]);
+        assert_eq!(texts(LogFilter::Important), ["started", "lead a", "lead b", "boom", "limit"]);
+        assert_eq!(LogFilter::All.next().next().next(), LogFilter::All);
+        assert_eq!(LogFilter::from_name(LogFilter::Important.name()), LogFilter::Important);
+        assert_eq!(LogFilter::from_name("junk"), LogFilter::All);
+        assert_eq!(LogFilter::Project.label("atlas"), "atlas");
     }
 
     #[test]

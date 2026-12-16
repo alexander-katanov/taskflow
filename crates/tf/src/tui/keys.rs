@@ -94,6 +94,12 @@ impl App {
             }
             KeyCode::PageDown | KeyCode::Char('J') | KeyCode::Char(' ') => self.scroll_by(self.pane_height as i32 / 2),
             KeyCode::PageUp | KeyCode::Char('K') => self.scroll_by(-(self.pane_height as i32 / 2)),
+            KeyCode::Char('f') if self.view == View::Dispatcher => {
+                self.disp_filter = self.disp_filter.next();
+                let _ = store::write_atomic(&filter_path(), self.disp_filter.name());
+                self.scroll = 0;
+                self.follow = true;
+            }
             KeyCode::Char('b') => {
                 self.show_backlog = !self.show_backlog;
                 self.build_rows();
@@ -219,10 +225,10 @@ impl App {
     }
 
     pub(super) fn scroll_by(&mut self, d: i32) {
-        let log = self.view == View::Log;
-        let (scroll, follow) = scroll_step(self.scroll, d, self.pane_lines, self.pane_height, log);
+        let follows = self.view == View::Log || self.view == View::Dispatcher;
+        let (scroll, follow) = scroll_step(self.scroll, d, self.pane_lines, self.pane_height, follows);
         self.scroll = scroll;
-        if log {
+        if follows {
             self.follow = follow;
         }
     }

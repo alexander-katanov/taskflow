@@ -51,7 +51,7 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let [mut main, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         self.banner_area = Rect::default();
-        if let Some(t) = crate::restart::banner_text(&self.outdated, &self.skipped_busy).filter(|_| main.height > 4) {
+        if let Some(t) = crate::restart::banner_text(&self.outdated, &self.skipped_busy, self.tui_old.as_deref()).filter(|_| main.height > 4) {
             let [b, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
             f.render_widget(Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Yellow))).style(Style::new().bg(Color::Yellow)), b);
             self.banner_area = b;
@@ -67,7 +67,7 @@ impl App {
         }
         let left_w = 38.min(main.width / 2);
         let [left, right] = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(10)]).areas(main);
-        let sp_h = (self.spaces.len() as u16 + 2).clamp(3, 12);
+        let sp_h = (self.spaces.len() as u16 + 2).clamp(3, 12.max(left.height / 3));
         let [sp, tasks] = Layout::vertical([Constraint::Length(sp_h), Constraint::Min(3)]).areas(left);
 
         self.spaces_area = sp;
@@ -140,7 +140,7 @@ impl App {
         f.render_widget(Paragraph::new(lines).block(block).scroll((top, 0)), area);
     }
 
-    pub(super) fn draw_spaces(&self, f: &mut Frame, area: Rect) {
+    pub(super) fn draw_spaces(&mut self, f: &mut Frame, area: Rect) {
         let d = if self.daemon_on { Span::styled(" dispatcher on ", Style::new().fg(Color::Green)) } else { Span::styled(" dispatcher off ", Style::new().fg(Color::Red)) };
         let block = Block::bordered().border_type(BorderType::Rounded).title(Line::from(vec![Span::raw(" spaces "), Span::styled(ADD_BTN, Style::new().fg(Color::Green).bold()), Span::raw(" ")])).title_top(Line::from(d).right_aligned());
         let w = area.width.saturating_sub(2) as usize;
@@ -153,6 +153,18 @@ impl App {
                 .map(|(i, s)| space_line(s, i == self.cur, self.live.iter().any(|l| l.project == s.project.name), w))
                 .collect()
         };
+        let h = area.height.saturating_sub(2) as usize;
+        let off = spaces_window(self.cur, self.spaces_off, lines.len(), h);
+        self.spaces_off = off;
+        let (above, below) = (off, lines.len().saturating_sub(off + h));
+        let mut block = block;
+        if above > 0 {
+            block = block.title_bottom(Line::styled(format!(" ↑ {above} more "), Style::new().fg(Color::DarkGray)));
+        }
+        if below > 0 {
+            block = block.title_bottom(Line::styled(format!(" ↓ {below} more "), Style::new().fg(Color::DarkGray)).right_aligned());
+        }
+        let lines: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
         f.render_widget(Paragraph::new(lines).block(block), area);
     }
 
@@ -506,6 +518,25 @@ pub(super) fn task_line<'a>(t: &Tracker, c: &Card, unseen: bool) -> Line<'a> {
     Line::from(spans)
 }
 
+
+/// First visible project of the spaces panel: the current one always stays in view.
+pub(super) fn spaces_window(cur: usize, off: usize, len: usize, height: usize) -> usize {
+    if height == 0 || len <= height {
+        return 0;
+    }
+    let mut off = off.min(len - height);
+    if cur < off {
+        off = cur;
+    } else if cur >= off + height {
+        off = cur + 1 - height;
+    }
+    off
+}
+
+/// The project under a click on panel row `row` (0 = first row inside the border), if any.
+pub(super) fn space_at(row: usize, off: usize, len: usize) -> Option<usize> {
+    Some(row + off).filter(|i| *i < len)
+}
 
 /// The first visible row of the task list. The selected row stays in view, and so do the
 /// non-selectable rows (headers) right above it, so scrolling up reaches every section header.

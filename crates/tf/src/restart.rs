@@ -123,6 +123,57 @@ pub fn restart_dispatcher(d: &dyn Dispatcher, dry: bool, wait: Duration) -> Resu
     }
 }
 
+/// Build of the tf binary installed on disk (what `tf restart` would start). A TUI that is itself
+/// old must not blame the parts that already run the installed build, so parts are compared with
+/// this, not with the calling process. Runs `<exe> -V` once per change of the file's mtime; falls
+/// back to this process's own build when the binary can't be asked.
+pub fn installed_build() -> String {
+    use std::sync::Mutex;
+    use std::time::SystemTime;
+    static CACHE: Mutex<Option<(std::path::PathBuf, SystemTime, String)>> = Mutex::new(None);
+    let own = || NOW.to_string();
+    let Ok(exe) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return own() };
+    let Ok(mtime) = std::fs::metadata(&exe).and_then(|m| m.modified()) else { return own() };
+    let mut c = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((p, t, b)) = c.as_ref() {
+        if *p == exe && *t == mtime {
+            return b.clone();
+        }
+    }
+    let build = std::process::Command::new(&exe)
+        .arg("-V")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| parse_version_output(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_else(own);
+    *c = Some((exe, mtime, build.clone()));
+    build
+}
+
+/// The build in `tf -V` output: "tf 0.2.0 (0.3.0 available)" → "0.2.0".
+fn parse_version_output(out: &str) -> Option<String> {
+    let v = out.trim().strip_prefix("tf ")?;
+    let v = if v.ends_with(" available)") { v.rsplit_once(" (").map_or(v, |(a, _)| a) } else { v };
+    (!v.is_empty()).then(|| v.to_string())
+}
+
+/// What is old, given the build of this process, of the installed binary and of the running parts
+/// (None: not running).
+#[derive(Debug, PartialEq, Default)]
+pub struct Staleness {
+    /// this TUI runs another build than the installed one
+    pub tui_old: bool,
+    pub dispatcher_old: bool,
+    pub server_old: bool,
+}
+
+/// A part is old only if its build differs from the installed one (a record-less part counts as old).
+pub fn staleness(tui: &str, installed: &str, dispatcher: Option<Option<&str>>, server: Option<Option<&str>>) -> Staleness {
+    let old = |p: Option<Option<&str>>| p.is_some_and(|b| b != Some(installed));
+    Staleness { tui_old: tui != installed, dispatcher_old: old(dispatcher), server_old: old(server) }
+}
+
 /// Which long-lived parts run an older build than the installed tf (for the TUI banner).
 pub fn old_parts(dispatcher_old: bool, server_old: bool) -> Vec<&'static str> {
     let mut v = vec![];
@@ -149,9 +200,10 @@ pub fn skipped_busy(line: &str) -> Vec<String> {
 
 /// The banner line for the old parts; None when nothing is old. `skipped`: busy sessions the last
 /// restart left alone (the banner then says why and that a click forces).
-pub fn banner_text(parts: &[&str], skipped: &[String]) -> Option<String> {
+pub fn banner_text(parts: &[&str], skipped: &[String], tui_old: Option<&str>) -> Option<String> {
     if parts.is_empty() {
-        return None;
+        // nothing to restart: if this TUI is the old one, only the user can fix that
+        return tui_old.map(|b| format!("⟳ tf updated ({b}): this TUI is old: press q and reopen tf"));
     }
     if !skipped.is_empty() && parts.contains(&"sessions") {
         return Some(format!("⟳ sessions skipped: {} busy: click to force restart", skipped.join(", ")));
@@ -251,10 +303,10 @@ mod tests {
         assert_eq!(skipped_busy(l), vec!["p/s1", "p/s2"]);
         assert!(!is_skipped("session server: shut down; sessions resume"));
         assert!(skipped_busy("dispatcher: restarted").is_empty());
-        let b = banner_text(&["sessions"], &["p/s1".to_string()]).unwrap();
+        let b = banner_text(&["sessions"], &["p/s1".to_string()], None).unwrap();
         assert!(b.contains("skipped") && b.contains("p/s1") && b.contains("force"), "{b}");
-        assert!(banner_text(&["dispatcher"], &["p/s1".to_string()]).unwrap().contains("restart"));
-        assert!(banner_text(&[], &[]).is_none());
+        assert!(banner_text(&["dispatcher"], &["p/s1".to_string()], None).unwrap().contains("restart"));
+        assert!(banner_text(&[], &[], None).is_none());
     }
 
     struct Fake {
@@ -328,13 +380,46 @@ mod tests {
     }
 
     #[test]
+    fn staleness_is_judged_against_the_installed_build() {
+        // everything on the installed build, TUI too: nothing old
+        assert_eq!(staleness("B", "B", Some(Some("B")), Some(Some("B"))), Staleness::default());
+        // old TUI, parts already restarted onto the installed build: only the TUI is old
+        let s = staleness("A", "B", Some(Some("B")), Some(Some("B")));
+        assert_eq!(s, Staleness { tui_old: true, dispatcher_old: false, server_old: false });
+        // parts still on the old build while the TUI is current
+        let s = staleness("B", "B", Some(Some("A")), Some(None));
+        assert_eq!(s, Staleness { tui_old: false, dispatcher_old: true, server_old: true });
+        // not running parts are never old
+        assert_eq!(staleness("B", "B", None, None), Staleness::default());
+        // old TUI and old dispatcher
+        let s = staleness("A", "B", Some(Some("A")), None);
+        assert!(s.tui_old && s.dispatcher_old && !s.server_old);
+    }
+
+    #[test]
+    fn tui_old_banner_has_no_restart_click() {
+        let t = banner_text(&[], &[], Some("0.3.0")).unwrap();
+        assert!(t.contains("this TUI is old") && t.contains("press q") && t.contains("0.3.0") && !t.contains("click"));
+        // parts to restart take the banner first
+        assert!(banner_text(&["dispatcher"], &[], Some("0.3.0")).unwrap().contains("click here to restart"));
+    }
+
+    #[test]
+    fn version_output_parsing() {
+        assert_eq!(parse_version_output("tf 0.2.0\n").as_deref(), Some("0.2.0"));
+        assert_eq!(parse_version_output("tf 0.2.0 (0.3.0 available)\n").as_deref(), Some("0.2.0"));
+        assert_eq!(parse_version_output("tf 0.2.0 (local build)\n").as_deref(), Some("0.2.0 (local build)"));
+        assert_eq!(parse_version_output("garbage"), None);
+    }
+
+    #[test]
     fn banner_lists_exactly_the_old_parts() {
-        assert_eq!(banner_text(&old_parts(false, false), &[]), None);
-        let t = banner_text(&old_parts(true, false), &[]).unwrap();
+        assert_eq!(banner_text(&old_parts(false, false), &[], None), None);
+        let t = banner_text(&old_parts(true, false), &[], None).unwrap();
         assert!(t.contains("dispatcher is old") && !t.contains("sessions"));
-        let t = banner_text(&old_parts(false, true), &[]).unwrap();
+        let t = banner_text(&old_parts(false, true), &[], None).unwrap();
         assert!(t.contains("sessions is old") && !t.contains("dispatcher"));
-        let t = banner_text(&old_parts(true, true), &[]).unwrap();
+        let t = banner_text(&old_parts(true, true), &[], None).unwrap();
         assert!(t.contains("dispatcher, sessions are old") && !t.contains("TUI"));
     }
 

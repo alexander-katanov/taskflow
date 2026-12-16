@@ -48,10 +48,7 @@ impl App {
         let inside = |r: Rect| m.column > r.x && m.column + 1 < r.x + r.width && m.row > r.y && m.row + 1 < r.y + r.height;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside(self.spaces_area) => {
-                let i = (m.row - self.spaces_area.y - 1) as usize;
-                if i >= self.spaces.len() {
-                    return;
-                }
+                let Some(i) = space_at((m.row - self.spaces_area.y - 1) as usize, self.spaces_off, self.spaces.len()) else { return };
                 let w = self.spaces_area.width.saturating_sub(2) as usize;
                 let col = (m.column - self.spaces_area.x - 1) as usize;
                 if w.checked_sub(col + 1).is_some_and(|from_end| from_end < 3) {
@@ -192,7 +189,11 @@ impl App {
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
                 let d = if m.kind == MouseEventKind::ScrollDown { 1 } else { -1 };
-                if inside(self.tasks_area) {
+                if inside(self.spaces_area) {
+                    let h = self.spaces_area.height.saturating_sub(2) as usize;
+                    let max = self.spaces.len().saturating_sub(h);
+                    self.spaces_off = (self.spaces_off as isize + d as isize).clamp(0, max as isize) as usize;
+                } else if inside(self.tasks_area) {
                     self.move_sel(d);
                 } else if self.view == View::Session && inside(self.sess_area) {
                     self.session_wheel(&m);

@@ -486,10 +486,15 @@ impl Resp {
     }
 }
 
+/// Seconds to wait before asking `user` again when it answered without a login.
+const NO_LOGIN_BACKOFF: u64 = 600;
+
 /// Parses `gh api -i` output: status line, headers, blank line, body.
 pub fn parse_http(out: &str) -> Resp {
+    // gh prints "\n\n" or (gh 2.105+) "\r\n\r\n" between headers and body
+    let out = out.replace("\r\n", "\n");
     let mut it = out.splitn(2, "\n\n");
-    let head = it.next().unwrap_or("").replace('\r', "");
+    let head = it.next().unwrap_or("").to_string();
     let body = it.next().unwrap_or("").to_string();
     let mut lines = head.lines();
     let status = lines.next().and_then(|l| l.split_whitespace().nth(1)).and_then(|c| c.parse().ok()).unwrap_or(0);
@@ -732,6 +737,10 @@ impl Watcher {
                 self.backoff_until = now + backoff_secs(&r, now);
             }
             self.me = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("login").and_then(Value::as_str).map(String::from));
+            if self.me.is_none() && self.backoff_until <= now {
+                self.backoff_until = now + NO_LOGIN_BACKOFF;
+                say_global("error", &format!("who am I answered {} without a login: not asking again for {} min", r.status, NO_LOGIN_BACKOFF / 60));
+            }
         }
         self.me.clone()
     }
@@ -1028,6 +1037,21 @@ mod tests {
         assert_eq!(backoff_secs(&r(&[], 403), 1000), DEFAULT_BACKOFF);
         assert!(rate_limited(&r(&[("retry-after", "3")], 403)));
         assert!(!rate_limited(&r(&[], 403)));
+    }
+
+    #[test]
+    fn crlf_answer_with_body_is_parsed() {
+        let r = parse_http("HTTP/2.0 200 OK\r\nContent-Type: application/json\r\n\r\n{\"login\":\"me\"}");
+        assert_eq!((r.status, r.body.as_str()), (200, "{\"login\":\"me\"}"));
+    }
+
+    #[test]
+    fn no_login_answer_backs_off_ten_minutes() {
+        let ok = Resp { status: 200, body: "garbage".into(), ..Default::default() };
+        let api = Fake(Default::default(), vec![ok]);
+        let mut wt = Watcher::default();
+        assert_eq!(wt.me(&api, 1000), None);
+        assert_eq!(wt.backoff_until, 1600);
     }
 
     #[test]

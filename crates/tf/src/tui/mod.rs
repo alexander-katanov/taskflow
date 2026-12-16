@@ -189,6 +189,8 @@ struct App {
     follow: bool,
     show_backlog: bool,
     show_closed: bool,
+    /// which events the dispatcher view shows (key f); saved in tui-dispfilter
+    disp_filter: dispatch_events::LogFilter,
     input: Option<Input>,
     /// the task form (E / n)
     form: Option<Form>,
@@ -201,6 +203,8 @@ struct App {
     daemon_on: bool,
     /// parts (dispatcher, sessions) that run an older build than the installed tf
     outdated: Vec<&'static str>,
+    /// installed build, when this TUI runs another one (it must be reopened)
+    tui_old: Option<String>,
     /// busy sessions the last restart skipped (the banner names them)
     skipped_busy: Vec<String>,
     /// where the banner was drawn (a click restarts)
@@ -232,6 +236,8 @@ struct App {
     /// panes at the last draw (for mouse clicks)
     right: Rect,
     spaces_area: Rect,
+    /// first visible project in the spaces panel
+    spaces_off: usize,
     tasks_area: Rect,
     /// project settings overlay: the selected row
     settings: Option<usize>,
@@ -398,6 +404,10 @@ fn seen_path() -> std::path::PathBuf {
     store::home().join("tui-seen")
 }
 
+fn filter_path() -> std::path::PathBuf {
+    store::home().join("tui-dispfilter")
+}
+
 impl App {
     fn new(project: Option<&str>) -> Result<App> {
         let seen = fs::read_to_string(seen_path())
@@ -415,6 +425,7 @@ impl App {
             follow: true,
             show_backlog: false,
             show_closed: false,
+            disp_filter: dispatch_events::LogFilter::from_name(&fs::read_to_string(filter_path()).unwrap_or_default()),
             input: None,
             form: None,
             msg: None,
@@ -423,6 +434,7 @@ impl App {
             first_scan: true,
             daemon_on: false,
             outdated: vec![],
+            tui_old: None,
             skipped_busy: vec![],
             banner_area: Rect::default(),
             update: None,
@@ -442,6 +454,7 @@ impl App {
             sess_area: Rect::default(),
             right: Rect::default(),
             spaces_area: Rect::default(),
+            spaces_off: 0,
             tasks_area: Rect::default(),
             settings: None,
             settings_tab: 0,
@@ -497,6 +510,8 @@ sess_sel_text: String::new(),
         self.children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.daemon_on = daemon::daemon_pid().is_some();
         self.outdated = crate::restart::old_parts(daemon::daemon_outdated(), session::outdated_server().is_some());
+        let installed = crate::restart::installed_build();
+        self.tui_old = (installed != env!("TF_VERSION")).then_some(installed);
         if !self.outdated.contains(&"sessions") {
             self.skipped_busy.clear();
         }
