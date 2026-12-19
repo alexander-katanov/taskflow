@@ -81,6 +81,8 @@ struct Dispatcher {
     status: events::Status,
     /// the usage limit last announced as an event (its end), so it is said once
     limit_said: Option<u64>,
+    /// the same per account (several accounts): name -> end of the limit announced
+    accounts_said: std::collections::HashMap<String, u64>,
     /// the PR watcher (tasks in Review with a PR on GitHub)
     pr: std::sync::Arc<std::sync::Mutex<crate::prwatch::Watcher>>,
     /// a PR poll is running on its own thread (gh can be slow: it must never hold the dispatch loop)
@@ -178,7 +180,8 @@ impl Dispatcher {
                     }
                 }
                 // the usage limit is account-wide: nothing starts in any project until the reset
-                if let Some(why) = crate::limit::reason() {
+                let chrome = t.get(&id).map(|c| crate::browser::needs_chrome(c, &t.project.card)).unwrap_or(false);
+                if let Some(why) = crate::accounts::wait_reason(chrome) {
                     if kind == Kind::Lead {
                         // the interrupted task already says "waiting for usage limit"; the others queue
                         if crate::phase::read(&t, &id).is_none_or(|ph| ph.phase != crate::phase::LIMIT) {
@@ -248,6 +251,27 @@ impl Dispatcher {
 
     /// One event when a usage limit starts to hold ("rate limited until 17:00").
     fn say_limit(&mut self) {
+        let (accs, strat) = crate::accounts::load();
+        if accs.len() > 1 {
+            let lim = crate::accounts::limited_set(&accs);
+            for (i, a) in accs.iter().enumerate() {
+                match crate::limit::active_for(&a.name) {
+                    Some(l) if self.accounts_said.get(&a.name) != Some(&l.until) => {
+                        self.accounts_said.insert(a.name.clone(), l.until);
+                        let using = match crate::accounts::pick(strat, &accs, &lim, false, 0) {
+                            crate::accounts::Pick::Use(j) if j != i => format!("using {}", accs[j].name),
+                            _ => "no other account is free".to_string(),
+                        };
+                        events::emit(Event::new("limit", format!("limit on {} until {}, {using}", a.name, crate::limit::clock(l.until))));
+                    }
+                    None if self.accounts_said.remove(&a.name).is_some() => {
+                        events::emit(Event::new("limit", format!("limit on {} is over", a.name)));
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         match crate::limit::active() {
             Some(l) if self.limit_said != Some(l.until) => {
                 self.limit_said = Some(l.until);
@@ -270,9 +294,16 @@ impl Dispatcher {
             }
             None => String::new(),
         };
-        let next = match crate::limit::active() {
-            Some(l) => format!("leads can start again at {}", crate::limit::clock(l.until)),
-            None => next,
+        let next = if crate::accounts::load().0.len() > 1 {
+            match crate::accounts::wait_reason(false) {
+                Some(why) => format!("leads can start again ({})", why.trim_start_matches("usage limit ")),
+                None => next,
+            }
+        } else {
+            match crate::limit::active() {
+                Some(l) => format!("leads can start again at {}", crate::limit::clock(l.until)),
+                None => next,
+            }
         };
         if next != self.status.next || !std::path::Path::new(&events::status_path()).exists() {
             self.status.next = next;
@@ -334,7 +365,7 @@ impl Dispatcher {
                 .and_then(|p| Tracker::load(p).ok())
                 .and_then(|t| t.status_of(&id));
             let key = (project.clone(), id.clone());
-            if counts_as_no_handoff(kind, status.as_deref(), crate::limit::active().is_some()) {
+            if counts_as_no_handoff(kind, status.as_deref(), crate::accounts::any_limited()) {
                 *self.no_handoff.entry(key).or_insert(0) += 1;
             } else if !(kind == Kind::Lead && status.as_deref() == Some("in_progress")) {
                 self.no_handoff.remove(&key);

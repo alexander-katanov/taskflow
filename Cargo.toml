@@ -3,7 +3,7 @@ members = ["crates/core", "crates/tf"]
 resolver = "2"
 
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 
 # vt100 0.15.2 panics when scrolled back further than one screen; see vendor/vt100/src/grid.rs (visible_rows)

@@ -200,6 +200,10 @@ When all subtasks are done (or the task cannot be done):
   `tf mv <ID> review`. Without an outcome the move is refused, and a task in Review with no outcome
   cannot be accepted cleanly. End your run.
 
+## Account (only when your prompt ends with "Account: <name>")
+
+tf runs on several Claude accounts and picked one for this run. The line also says whether Claude in Chrome is available on it. Without Chrome on this account, do not try the browser tools. A task marked `needs: chrome` only runs on accounts that have it.
+
 ## Browser (only when your prompt says "Browser: ON")
 
 You then drive the human's own Chrome (Claude in Chrome, tools `mcp__claude-in-chrome__*`), with their logins. Their browser is shared: only you have it right now. Rules, no exceptions unless the task text explicitly allows it:

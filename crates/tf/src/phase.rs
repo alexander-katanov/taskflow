@@ -142,7 +142,7 @@ pub fn view(t: &Tracker, c: &Card) -> Option<View> {
         return Some(View { icon: "▶", short: "running".into(), long: "running (no state file: started by an older tf)".into(), level: Level::Normal });
     }
     // a limit phase only means something while the limit holds
-    let ph = read(t, &id).filter(|p| p.phase != LIMIT || crate::limit::active().is_some());
+    let ph = read(t, &id).filter(|p| p.phase != LIMIT || crate::accounts::any_limited());
     view_of(ph, st == "in_progress", blocked, pause_path(t, &id).exists(), crate::daemon::daemon_pid().is_some(), now())
 }
 

@@ -1,3 +1,4 @@
+mod accounts;
 mod auto;
 mod browser;
 mod daemon;
@@ -103,6 +104,8 @@ enum Cmd {
     Show { id: String },
     /// Approximate cost and tokens of lead runs, per task and in total
     Usage,
+    /// Check the setup (several accounts: shared <config_dir>/projects); `tf help accounts` explains it
+    Doctor,
     /// Timing trace: slowest operations, totals, and the tree of the slowest one
     Trace {
         /// Only the last … (500ms, 30s, 15m, 2h, 1d)
@@ -487,6 +490,22 @@ fn run() -> Result<()> {
         println!("tf {}{}", env!("TF_VERSION"), update::version_suffix());
         return Ok(());
     }
+    if std::env::args().nth(3).is_none() {
+        let a: Vec<String> = std::env::args().skip(1).collect();
+        match a.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+            ["help", "accounts"] => {
+                print!("{}", accounts::HELP);
+                return Ok(());
+            }
+            ["doctor"] => {
+                if !accounts::doctor() {
+                    std::process::exit(1);
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
+    }
     let cli = Cli::parse();
     let who = author(&cli);
     tf_core::trace::init(match &cli.cmd {
@@ -593,6 +612,11 @@ fn run() -> Result<()> {
         Cmd::Show { id } => show(&tracker(&cli)?, id)?,
         Cmd::Trace { since, slow, op } => diag::trace_cmd(since, slow, op.as_deref())?,
         Cmd::Debug { action: DebugCmd::Bundle { since, push, out } } => diag::bundle(since, *push, out.clone())?,
+        Cmd::Doctor => {
+            if !accounts::doctor() {
+                std::process::exit(1);
+            }
+        }
         Cmd::Usage => usage_cmd(&tracker(&cli)?),
         Cmd::Stats { action } => match action {
             StatsCmd::Tools { all, since, rebuild } => {

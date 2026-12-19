@@ -294,53 +294,124 @@ pub fn event_line(e: &Event, pw: usize) -> String {
     format!("{}  {}{}", clock_secs(e.ts), project_cell(e, pw), e.text)
 }
 
-/// Which events the dispatcher view shows; `f` cycles through them.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Which events the dispatcher view shows; `f` opens a list to pick one.
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum LogFilter {
     #[default]
     All,
-    /// the current project, plus events without a project
-    Project,
     /// errors, limits, leads and status changes: no gh and pr lines
     Important,
+    /// `error` and `limit` events
+    Errors,
+    /// `lead` and `delivery` events
+    Leads,
+    /// `gh` and `pr` events
+    Github,
+    /// `system` events
+    System,
+    /// events of the task selected on the board
+    Task,
+    /// one project's events; the empty name means events without a project
+    Project(String),
 }
 
 impl LogFilter {
-    pub fn next(self) -> LogFilter {
+    /// The name saved in `tui-dispfilter`.
+    pub fn name(&self) -> String {
         match self {
-            LogFilter::All => LogFilter::Project,
-            LogFilter::Project => LogFilter::Important,
-            LogFilter::Important => LogFilter::All,
+            LogFilter::All => "all".into(),
+            LogFilter::Important => "important".into(),
+            LogFilter::Errors => "errors".into(),
+            LogFilter::Leads => "leads".into(),
+            LogFilter::Github => "github".into(),
+            LogFilter::System => "system".into(),
+            LogFilter::Task => "task".into(),
+            LogFilter::Project(p) => format!("project:{p}"),
         }
     }
-    pub fn name(self) -> &'static str {
+    /// Reads a saved name. A project that is not in `projects` (and unknown text) gives `All`.
+    pub fn from_name(s: &str, projects: &[String]) -> LogFilter {
+        let s = s.trim();
+        if let Some(p) = s.strip_prefix("project:") {
+            return if p.is_empty() || projects.iter().any(|x| x == p) { LogFilter::Project(p.into()) } else { LogFilter::All };
+        }
+        [LogFilter::All, LogFilter::Important, LogFilter::Errors, LogFilter::Leads, LogFilter::Github, LogFilter::System, LogFilter::Task]
+            .into_iter()
+            .find(|f| f.name() == s)
+            .unwrap_or_default()
+    }
+    /// For the pane title and the list: "all", "errors", "project: atlas", "task: T-5".
+    pub fn label(&self, task: Option<&str>) -> String {
         match self {
-            LogFilter::All => "all",
-            LogFilter::Project => "project",
-            LogFilter::Important => "important",
+            LogFilter::Project(p) if p.is_empty() => "project: (none)".into(),
+            LogFilter::Project(p) => format!("project: {p}"),
+            LogFilter::Task => format!("task: {}", task.unwrap_or("none selected")),
+            f => f.name(),
         }
     }
-    pub fn from_name(s: &str) -> LogFilter {
-        [LogFilter::All, LogFilter::Project, LogFilter::Important].into_iter().find(|f| f.name() == s.trim()).unwrap_or_default()
-    }
-    /// For the pane title: "all", the project's name, or "important".
-    pub fn label(self, project: &str) -> String {
-        match self {
-            LogFilter::Project if !project.is_empty() => project.to_string(),
-            f => f.name().to_string(),
-        }
-    }
-    pub fn keeps(self, e: &Event, project: &str) -> bool {
+    /// `task` is the task selected on the board.
+    pub fn keeps(&self, e: &Event, task: Option<&str>) -> bool {
+        let kind = e.kind.as_str();
         match self {
             LogFilter::All => true,
-            LogFilter::Project => e.project.as_deref().is_none_or(|p| p == project),
-            LogFilter::Important => !matches!(e.kind.as_str(), "gh" | "pr"),
+            LogFilter::Important => !matches!(kind, "gh" | "pr"),
+            LogFilter::Errors => matches!(kind, "error" | "limit"),
+            LogFilter::Leads => matches!(kind, "lead" | "delivery"),
+            LogFilter::Github => matches!(kind, "gh" | "pr"),
+            LogFilter::System => kind == "system",
+            LogFilter::Task => task.is_some() && e.task.as_deref() == task,
+            LogFilter::Project(p) => e.project.as_deref().unwrap_or("") == p,
         }
     }
 }
 
-pub fn filter_events(ev: Vec<Event>, f: LogFilter, project: &str) -> Vec<Event> {
-    ev.into_iter().filter(|e| f.keeps(e, project)).collect()
+/// The filters the list offers: the fixed ones, then the current project, the other projects in
+/// `ev` (sorted), and last the events without a project (when there are some).
+pub fn filter_choices(ev: &[Event], current: &str) -> Vec<LogFilter> {
+    let mut v = vec![LogFilter::All, LogFilter::Important, LogFilter::Errors, LogFilter::Leads, LogFilter::Github, LogFilter::System, LogFilter::Task];
+    if !current.is_empty() {
+        v.push(LogFilter::Project(current.into()));
+    }
+    let mut others: Vec<&str> = ev.iter().filter_map(|e| e.project.as_deref()).filter(|p| !p.is_empty() && *p != current).collect();
+    others.sort();
+    others.dedup();
+    v.extend(others.into_iter().map(|p| LogFilter::Project(p.into())));
+    if ev.iter().any(|e| e.project.is_none()) {
+        v.push(LogFilter::Project(String::new()));
+    }
+    v
+}
+
+pub fn filter_events(ev: Vec<Event>, f: &LogFilter, task: Option<&str>) -> Vec<Event> {
+    ev.into_iter().filter(|e| f.keeps(e, task)).collect()
+}
+
+/// Whether the search `q` (case-insensitive substring) hits the event: its text, task id,
+/// project or PR number. An empty query hits everything.
+pub fn matches(e: &Event, q: &str) -> bool {
+    let q = q.to_lowercase();
+    q.is_empty()
+        || e.text.to_lowercase().contains(&q)
+        || e.task.as_deref().is_some_and(|t| t.to_lowercase().contains(&q))
+        || e.project.as_deref().is_some_and(|p| p.to_lowercase().contains(&q))
+        || e.pr.is_some_and(|n| n.to_string().contains(&q))
+}
+
+/// Char ranges of `line` that the case-insensitive search `q` covers, left to right, not overlapping.
+pub fn match_ranges(line: &[char], q: &str) -> Vec<(usize, usize)> {
+    let q: Vec<char> = q.to_lowercase().chars().collect();
+    let low: Vec<char> = line.iter().map(|c| c.to_lowercase().next().unwrap_or(*c)).collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while !q.is_empty() && i + q.len() <= low.len() {
+        if low[i..i + q.len()] == q[..] {
+            out.push((i, i + q.len()));
+            i += q.len();
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn clock_secs(ts: u64) -> String {
@@ -360,6 +431,31 @@ mod tests {
         let j = bare.to_json();
         assert!(j.get("task").is_none() && j.get("pr").is_none());
         assert_eq!(Event::from_json(&j), Some(bare));
+    }
+
+    #[test]
+    fn search_matches_text_task_project_and_pr_ignoring_case() {
+        let e = Event { ts: 1, kind: "gh".into(), project: Some("Atlas".into()), task: Some("T-12".into()), pr: Some(345), text: "Changes Requested".into() };
+        for q in ["", "changes req", "CHANGES", "t-12", "atlas", "ATL", "345", "45"] {
+            assert!(matches(&e, q), "{q}");
+        }
+        for q in ["nope", "T-13", "346"] {
+            assert!(!matches(&e, q), "{q}");
+        }
+        let bare = Event::new("system", "started");
+        assert!(matches(&bare, "START") && !matches(&bare, "T-1"));
+    }
+
+    #[test]
+    fn search_after_filter_and_ranges() {
+        let mk = |k: &str, t: &str| Event::new(k, t);
+        let ev = vec![mk("error", "boom one"), mk("gh", "boom two"), mk("error", "fine")];
+        let kept: Vec<_> = filter_events(ev, &LogFilter::Errors, None).into_iter().filter(|e| matches(e, "BOOM")).collect();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "boom one");
+        let l: Vec<char> = "Foo foo FOO".chars().collect();
+        assert_eq!(match_ranges(&l, "foo"), vec![(0, 3), (4, 7), (8, 11)]);
+        assert!(match_ranges(&l, "").is_empty() && match_ranges(&l, "x").is_empty());
     }
 
     #[test]
@@ -432,25 +528,62 @@ mod tests {
         assert!(event_line(&b, 0).ends_with("  dispatcher started") && !event_line(&b, 0).ends_with("   dispatcher started"));
     }
 
-    #[test]
-    fn filters_over_a_mixed_list() {
-        let list = vec![
+    fn mixed() -> Vec<Event> {
+        let mut t = ev("lead", Some("a"), "lead a");
+        t.task = Some("T-1".into());
+        vec![
             ev("system", None, "started"),
-            ev("lead", Some("a"), "lead a"),
+            t,
             ev("lead", Some("b"), "lead b"),
+            ev("delivery", Some("b"), "delivered"),
             ev("gh", None, "gh call"),
-            ev("gh", Some("a"), "pr a"),
+            ev("pr", Some("a"), "pr a"),
             ev("error", None, "boom"),
             ev("limit", None, "limit"),
-        ];
-        let texts = |f| filter_events(list.clone(), f, "a").into_iter().map(|e| e.text).collect::<Vec<_>>();
-        assert_eq!(texts(LogFilter::All).len(), 7);
-        assert_eq!(texts(LogFilter::Project), ["started", "lead a", "gh call", "pr a", "boom", "limit"]);
-        assert_eq!(texts(LogFilter::Important), ["started", "lead a", "lead b", "boom", "limit"]);
-        assert_eq!(LogFilter::All.next().next().next(), LogFilter::All);
-        assert_eq!(LogFilter::from_name(LogFilter::Important.name()), LogFilter::Important);
-        assert_eq!(LogFilter::from_name("junk"), LogFilter::All);
-        assert_eq!(LogFilter::Project.label("atlas"), "atlas");
+        ]
+    }
+
+    #[test]
+    fn each_filter_keeps_its_events() {
+        let list = mixed();
+        let texts = |f: LogFilter, task: Option<&str>| filter_events(list.clone(), &f, task).into_iter().map(|e| e.text).collect::<Vec<_>>();
+        assert_eq!(texts(LogFilter::All, None).len(), 8);
+        assert_eq!(texts(LogFilter::Important, None), ["started", "lead a", "lead b", "delivered", "boom", "limit"]);
+        assert_eq!(texts(LogFilter::Errors, None), ["boom", "limit"]);
+        assert_eq!(texts(LogFilter::Leads, None), ["lead a", "lead b", "delivered"]);
+        assert_eq!(texts(LogFilter::Github, None), ["gh call", "pr a"]);
+        assert_eq!(texts(LogFilter::System, None), ["started"]);
+        assert_eq!(texts(LogFilter::Task, Some("T-1")), ["lead a"]);
+        assert!(texts(LogFilter::Task, None).is_empty());
+        assert_eq!(texts(LogFilter::Project("a".into()), None), ["lead a", "pr a"]);
+        assert_eq!(texts(LogFilter::Project(String::new()), None), ["started", "gh call", "boom", "limit"]);
+        // a kind that is in no list still shows under all
+        let odd = vec![ev("queue", None, "q")];
+        assert_eq!(filter_events(odd, &LogFilter::All, None).len(), 1);
+    }
+
+    #[test]
+    fn choices_list_the_current_project_first() {
+        let c = filter_choices(&mixed(), "b");
+        assert_eq!(&c[..7], [LogFilter::All, LogFilter::Important, LogFilter::Errors, LogFilter::Leads, LogFilter::Github, LogFilter::System, LogFilter::Task]);
+        assert_eq!(&c[7..], [LogFilter::Project("b".into()), LogFilter::Project("a".into()), LogFilter::Project(String::new())]);
+        // no events without a project: no such entry; current project not in the log still listed
+        let only = vec![ev("lead", Some("a"), "x")];
+        assert_eq!(filter_choices(&only, "z")[7..], [LogFilter::Project("z".into()), LogFilter::Project("a".into())]);
+    }
+
+    #[test]
+    fn saved_names_load_back() {
+        let projects = vec!["a".to_string()];
+        for f in filter_choices(&mixed(), "a") {
+            assert_eq!(LogFilter::from_name(&f.name(), &projects), if matches!(&f, LogFilter::Project(p) if p == "b") { LogFilter::All } else { f });
+        }
+        assert_eq!(LogFilter::from_name(" errors\n", &projects), LogFilter::Errors);
+        assert_eq!(LogFilter::from_name("project:gone", &projects), LogFilter::All);
+        assert_eq!(LogFilter::from_name("project", &projects), LogFilter::All, "the old saved value");
+        assert_eq!(LogFilter::from_name("junk", &projects), LogFilter::All);
+        assert_eq!(LogFilter::Project("atlas".into()).label(None), "project: atlas");
+        assert_eq!(LogFilter::Task.label(Some("T-5")), "task: T-5");
     }
 
     #[test]

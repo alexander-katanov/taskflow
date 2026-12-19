@@ -19,7 +19,7 @@ impl App {
             }
             return;
         }
-        if self.picker.is_some() || self.input.is_some() || self.settings.is_some() {
+        if self.picker.is_some() || self.disp_pick.is_some() || self.input.is_some() || self.settings.is_some() {
             return;
         }
         let ba = self.banner_area;
@@ -168,7 +168,7 @@ impl App {
             }
             MouseEventKind::Down(MouseButton::Left) if self.in_card(m.column, m.row) => {
                 self.card_sel = Some(((m.column, m.row), (m.column, m.row)));
-                self.card_sel_ctx = (self.sel.clone(), self.scroll, self.card_area);
+                self.card_sel_ctx = (self.view, self.sel.clone(), self.scroll, self.card_area);
                 self.card_sel_text.clear();
             }
             MouseEventKind::Drag(MouseButton::Left) if self.card_sel.is_some() => {
@@ -219,9 +219,9 @@ impl App {
         self.view == View::Session && inside
     }
 
-    /// Is the cell inside the card's text area (the card view)?
+    /// Is the cell inside the text area of the card, the task log or the dispatcher log?
     pub(super) fn in_card(&self, x: u16, y: u16) -> bool {
-        let shown = self.view == View::Card;
+        let shown = matches!(self.view, View::Card | View::Log | View::Dispatcher);
         let a = self.card_area;
         shown && x >= a.x && x < a.right() && y >= a.y && y < a.bottom()
     }
@@ -230,7 +230,7 @@ impl App {
     /// release, copies it. Cells are read back from the frame, so wrapped rows and scroll just work.
     pub(super) fn apply_card_selection(&mut self, f: &mut Frame) {
         let Some(((ax, ay), (bx, by))) = self.card_sel else { return };
-        if self.card_sel_ctx != (self.sel.clone(), self.scroll, self.card_area) {
+        if self.card_sel_ctx != (self.view, self.sel.clone(), self.scroll, self.card_area) {
             self.card_sel = None;
             self.copy_pending = false;
             return;
@@ -238,22 +238,37 @@ impl App {
         let ((sx, sy), (ex, ey)) = if (ay, ax) <= (by, bx) { ((ax, ay), (bx, by)) } else { ((bx, by), (ax, ay)) };
         let a = self.card_area;
         let buf = f.buffer_mut();
-        let mut rows = vec![];
+        let mut rows: Vec<String> = vec![];
+        let wrapped = matches!(self.view, View::Log | View::Dispatcher);
         for y in sy..=ey {
             let x0 = if y == sy { sx } else { a.x };
             let x1 = if y == ey { ex } else { a.right().saturating_sub(1) };
+            // a row that continues a wrapped line: leave out the indent added for the wrap
+            let cont = if wrapped { self.wrap_cont.get((self.scroll + (y - a.y)) as usize).copied().flatten() } else { None };
+            let skip = cont.map_or(0, |(n, _)| a.x + n);
             let mut row = String::new();
             for x in x0..=x1 {
                 let cell = &mut buf[(x, y)];
-                row.push_str(cell.symbol());
+                if x >= skip {
+                    row.push_str(cell.symbol());
+                }
                 cell.modifier.insert(ratatui::style::Modifier::REVERSED);
             }
-            rows.push(row.trim_end().to_string());
+            let row = row.trim_end().to_string();
+            match (cont, rows.last_mut()) {
+                (Some((_, join)), Some(prev)) => {
+                    prev.push_str(join);
+                    prev.push_str(&row);
+                }
+                _ => rows.push(row),
+            }
         }
         self.card_sel_text = rows.join("\n");
         if self.copy_pending {
             self.copy_pending = false;
-            copy_to_clipboard(&self.card_sel_text);
+            (self.clip)(&self.card_sel_text);
+            let n = rows.len();
+            self.flash(format!("copied {n} line{}", if n == 1 { "" } else { "s" }), false);
         }
     }
 

@@ -98,6 +98,9 @@ impl App {
         if let Some(p) = self.picker.as_mut() {
             p.draw(f, main);
         }
+        if self.disp_pick.is_some() {
+            self.draw_disp_pick(f, main);
+        }
         if self.help.is_some() {
             self.draw_help(f, f.area());
         }
@@ -196,7 +199,7 @@ impl App {
                     Span::styled(format!("  {key}"), Style::new().fg(Color::DarkGray)),
                 ])),
                 Row::Dispatcher => ListItem::new(dispatcher_line(w, self.disp_dot())),
-                Row::Session(n) => ListItem::new(session_line(n, w, self.has_unseen(&t.project.name, n), self.is_live(&t.project.name, n))),
+                Row::Session(n) => ListItem::new(session_line_on(n, w, self.has_unseen(&t.project.name, n), self.is_live(&t.project.name, n), session::account_label(&t.project.name, n, &self.accounts.0).as_deref())),
                 Row::Task(id) => match t.get(id) {
                     Ok(c) => ListItem::new(task_line(t, c, !self.is_seen(t, c))),
                     Err(_) => ListItem::new(id.clone()),
@@ -299,13 +302,21 @@ impl App {
         let w = lines.iter().map(|(_, a, _)| a.chars().count()).max().unwrap_or(4);
         let width = area.width.saturating_sub(2) as usize;
         let styled: Vec<Line> = lines.iter().flat_map(|(ts, a, l)| log_lines(ts, a, l, w, width)).collect();
+        self.wrap_cont = lines.iter().flat_map(|(ts, a, l)| {
+            let indent = (ts.chars().count() + 1 + w + 1) as u16;
+            let n = log_lines(ts, a, l, w, width).len();
+            (0..n).map(move |i| (i > 0).then_some((indent, " ")))
+        }).collect();
         self.pane_lines = styled.len();
         self.pane_height = h;
-        if self.follow {
+        // a selection pins the scroll: new lines must not move it
+        if self.follow && self.card_sel.is_none() {
             self.scroll = max_scroll(styled.len(), h, true) as u16;
         }
+        self.card_area = block.inner(area);
         let p = Paragraph::new(styled).block(block.title(title)).scroll((self.scroll, 0));
         f.render_widget(p, area);
+        self.apply_card_selection(f);
     }
 
     pub(super) fn draw_footer(&self, f: &mut Frame, area: Rect) {
@@ -379,6 +390,24 @@ impl App {
         let confirm = matches!(inp.kind, InputKind::Confirm(..));
         if let InputKind::Pick(st) = &inp.kind {
             return self.draw_pick(f, area, inp, st);
+        }
+        if let InputKind::Account(p) = &inp.kind {
+            let h = (p.labels.len() as u16 + 2).min(area.height);
+            let r = popup_rect(area, w, h, area.y + area.height / 3);
+            f.render_widget(Clear, r);
+            let block = Block::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::new().fg(Color::Yellow))
+                .title(format!(" {} ", one_line(&inp.prompt, (w as usize).saturating_sub(4))))
+                .title_bottom(Line::from(" up/down pick · enter ok · esc cancel ").dim());
+            let lines: Vec<Line> = p
+                .labels
+                .iter()
+                .enumerate()
+                .map(|(i, t)| if i == p.sel { Line::styled(format!("> {t}"), Style::new().fg(Color::Cyan)) } else { Line::from(format!("  {t}")) })
+                .collect();
+            f.render_widget(Paragraph::new(lines).block(block), r);
+            return;
         }
         let inner_w = w.saturating_sub(2).max(1) as usize;
         let (rows, (crow, ccol)) = inp.layout(inner_w);

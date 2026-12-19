@@ -21,9 +21,10 @@ impl App {
             }
             return;
         }
-        // a prompt opened over the session (a click on [+], ✎, ✕) takes the keys, not claude;
-        // after it closes the session has them again
-        if self.view == View::Session && self.input.is_none() {
+        // an overlay opened over the session (a click on [+], ✎, ✕, a form, settings, tools) takes
+        // the keys, not claude; after it closes the session has them again
+        let overlay = self.input.is_some() || self.picker.is_some() || self.form.is_some() || self.settings.is_some() || self.tools.is_some() || self.disp_pick.is_some();
+        if self.view == View::Session && !overlay {
             self.session_key(k);
             return;
         }
@@ -36,9 +37,17 @@ impl App {
             self.copy_pending = self.card_sel.is_some();
             return;
         }
+        if self.disp_search_open && self.view == View::Dispatcher {
+            self.disp_search_key(k);
+            return;
+        }
         // the same key shows and hides the main session
         if is_toggle_key(&k) && self.picker.is_none() && self.input.is_none() && self.form.is_none() {
             self.open_session();
+            return;
+        }
+        if self.disp_pick.is_some() {
+            self.disp_pick_key(k);
             return;
         }
         if self.form.is_some() {
@@ -55,6 +64,11 @@ impl App {
             return;
         }
         if self.settings.is_some() {
+            if self.input.is_some() {
+                // an account text asked from the Accounts tab
+                self.on_input_key(k);
+                return;
+            }
             self.settings_key(k);
             return;
         }
@@ -94,11 +108,14 @@ impl App {
             }
             KeyCode::PageDown | KeyCode::Char('J') | KeyCode::Char(' ') => self.scroll_by(self.pane_height as i32 / 2),
             KeyCode::PageUp | KeyCode::Char('K') => self.scroll_by(-(self.pane_height as i32 / 2)),
-            KeyCode::Char('f') if self.view == View::Dispatcher => {
-                self.disp_filter = self.disp_filter.next();
-                let _ = store::write_atomic(&filter_path(), self.disp_filter.name());
+            KeyCode::Char('/') if self.view == View::Dispatcher => self.disp_search_open = true,
+            KeyCode::Esc if self.view == View::Dispatcher && !self.disp_search.is_empty() => {
+                self.disp_search.clear();
                 self.scroll = 0;
                 self.follow = true;
+            }
+            KeyCode::Char('f') if self.view == View::Dispatcher => {
+                self.open_disp_pick();
             }
             KeyCode::Char('b') => {
                 self.show_backlog = !self.show_backlog;
@@ -113,6 +130,7 @@ impl App {
             KeyCode::Char('N') if self.spaces.is_empty() => self.no_project(),
             KeyCode::Char('N') => self.open_input(InputKind::NewSession, "New session — name (empty = auto)".into()),
             KeyCode::Char('A') if self.sel_sess.as_deref() == Some(session::MAIN) => self.open_pick(None, self.recent()),
+            KeyCode::Char('M') if self.sel_sess.as_deref() == Some(session::MAIN) => self.ask_move_main(),
             KeyCode::Char('T') => self.ask_new_terminal(),
             KeyCode::Char('x') if k.modifiers.contains(KeyModifiers::CONTROL) => self.ask_remove_project(self.cur),
             KeyCode::Char('x') => self.close_selected_session(),

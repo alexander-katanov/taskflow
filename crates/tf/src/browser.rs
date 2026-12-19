@@ -10,6 +10,12 @@ pub fn effective(task: &Card, project: &Card) -> bool {
     pick(task).or_else(|| pick(project)).as_deref() == Some("chrome")
 }
 
+/// Must this task run on a chrome account? `needs: chrome` (task, else project) or the browser itself.
+pub fn needs_chrome(task: &Card, project: &Card) -> bool {
+    let pick = |c: &Card| c.front.get("needs").map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    pick(task).or_else(|| pick(project)).as_deref() == Some("chrome") || effective(task, project)
+}
+
 pub fn lock_path() -> PathBuf {
     store::home().join("browser.lock")
 }
@@ -48,6 +54,16 @@ mod tests {
         assert!(!effective(&card("off"), &card("chrome")));
         assert!(effective(&card("chrome"), &card("off")));
         assert!(!effective(&card("bogus"), &card("")));
+    }
+
+    #[test]
+    fn needs_chrome_from_task_project_or_browser() {
+        let n = |v: &str| Card::parse(PathBuf::new(), &format!("---\nid: T-1\nneeds: {v}\n---\n\n## Description\n")).unwrap();
+        assert!(!needs_chrome(&card(""), &card("")));
+        assert!(needs_chrome(&n("chrome"), &card("")));
+        assert!(needs_chrome(&card(""), &n("chrome")));
+        assert!(needs_chrome(&card("chrome"), &card("")));
+        assert!(!needs_chrome(&n("other"), &card("")));
     }
 
     #[test]

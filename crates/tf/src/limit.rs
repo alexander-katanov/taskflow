@@ -1,20 +1,16 @@
 //! Usage / rate limit of the Claude account ("You've hit your 5-hour limit · resets 6:40pm
-//! (Europe/Athens)"). It is account-wide, so one machine-wide record (`<home>/usage_limit`, json:
+//! (Europe/Athens)"). It is account-wide, so one machine-wide record (`<home>/usage_limit.<account>`, json:
 //! until, backoff, text) holds every lead back until it expires. A run whose result is the limit
 //! message is not a "stopped without a hand-off"; the dispatcher starts nothing while the record holds.
 
 use serde_json::{json, Value};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use tf_core::store;
 
 /// Back-off when the message gives no reset time: 15 min, doubling, at most 2 h.
 const BASE_BACKOFF: u64 = 15 * 60;
 const MAX_BACKOFF: u64 = 2 * 3600;
-
-fn file() -> PathBuf {
-    store::home().join("usage_limit")
-}
 
 pub fn now() -> u64 {
     crate::phase::now()
@@ -116,29 +112,74 @@ pub struct Limit {
     pub text: String,
 }
 
-fn read() -> Option<Limit> {
-    let v: Value = serde_json::from_str(&fs::read_to_string(file()).ok()?).ok()?;
+/// Name used for the single implicit account when no `accounts` list is configured.
+pub const DEFAULT_ACCOUNT: &str = "default";
+
+/// The account the argument-less helpers mean: the first configured one, else "default".
+pub fn default_account() -> String {
+    crate::accounts::load().0.first().map(|a| a.name.clone()).unwrap_or_else(|| DEFAULT_ACCOUNT.into())
+}
+
+fn legacy_file(home: &Path) -> PathBuf {
+    home.join("usage_limit")
+}
+
+/// `<home>/usage_limit.<account>`: one record per account.
+fn file_in(home: &Path, account: &str) -> PathBuf {
+    let safe: String = account.chars().map(|c| if c.is_ascii_alphanumeric() || "-_.".contains(c) { c } else { '_' }).collect();
+    home.join(format!("usage_limit.{safe}"))
+}
+
+/// Reads the record of `account`. The old global `<home>/usage_limit` belongs to `first` (the first
+/// account, or the default one): it is moved to that account's file when this account is `first`.
+fn read_in(home: &Path, account: &str, first: &str) -> Option<Limit> {
+    let f = file_in(home, account);
+    if account == first && !f.exists() && legacy_file(home).is_file() {
+        let _ = fs::rename(legacy_file(home), &f);
+    }
+    let v: Value = serde_json::from_str(&fs::read_to_string(f).ok()?).ok()?;
     Some(Limit { until: v.get("until")?.as_u64()?, backoff: v.get("backoff").and_then(Value::as_u64).unwrap_or(0), text: v.get("text").and_then(Value::as_str).unwrap_or("").into() })
 }
 
-/// The limit while it still holds (until > now); None otherwise.
+fn first_name() -> String {
+    default_account()
+}
+
+fn read(account: &str) -> Option<Limit> {
+    read_in(&store::home(), account, &first_name())
+}
+
+/// The limit of `account` while it still holds (until > now); None otherwise.
+pub fn active_for(account: &str) -> Option<Limit> {
+    read(account).filter(|l| l.until > now())
+}
+
+/// Same for the default (first) account: the single-account behaviour.
 pub fn active() -> Option<Limit> {
-    read().filter(|l| l.until > now())
+    active_for(&default_account())
 }
 
 /// "usage limit until 18:40" for queues and start reports.
+pub fn reason_for(account: &str) -> Option<String> {
+    active_for(account).map(|l| format!("usage limit until {}", clock(l.until)))
+}
+
 pub fn reason() -> Option<String> {
-    active().map(|l| format!("usage limit until {}", clock(l.until)))
+    reason_for(&default_account())
 }
 
-/// Records a limit seen in a run. Returns true when this changed the record (new limit, or a later
-/// moment), so History gets one line, not one per retry.
+/// Records a limit seen in a run on `account`. Returns true when this changed the record (new limit,
+/// or a later moment), so History gets one line, not one per retry.
+pub fn record_for(account: &str, text: &str) -> bool {
+    record_in(&store::home(), account, &first_name(), text, now(), local_offset(), &zone_offset)
+}
+
 pub fn record(text: &str) -> bool {
-    record_at(text, now(), local_offset(), &zone_offset)
+    record_for(&default_account(), text)
 }
 
-pub fn record_at(text: &str, now: u64, local: i32, zone: &dyn Fn(&str) -> Option<i32>) -> bool {
-    let prev = read();
+pub fn record_in(home: &Path, account: &str, first: &str, text: &str, now: u64, local: i32, zone: &dyn Fn(&str) -> Option<i32>) -> bool {
+    let prev = read_in(home, account, first);
     let (until, backoff) = match parse_reset(text, now, local, zone) {
         Some(u) => (u, 0),
         None => {
@@ -156,16 +197,21 @@ pub fn record_at(text: &str, now: u64, local: i32, zone: &dyn Fn(&str) -> Option
     if prev.as_ref().is_some_and(|p| p.until > now && p.until >= until) {
         return false;
     }
-    let _ = fs::create_dir_all(store::home());
-    let _ = fs::write(file(), json!({"until": until, "backoff": backoff, "text": text}).to_string());
+    let _ = fs::create_dir_all(home);
+    let _ = fs::write(file_in(home, account), json!({"until": until, "backoff": backoff, "text": text}).to_string());
     true
 }
 
-/// A run ended without a limit: forget the back-off growth.
-pub fn ok() {
-    if read().is_some_and(|l| l.until <= now()) {
-        let _ = fs::remove_file(file());
+/// A run on `account` ended without a limit: forget the back-off growth.
+pub fn ok_for(account: &str) {
+    let home = store::home();
+    if read_in(&home, account, &first_name()).is_some_and(|l| l.until <= now()) {
+        let _ = fs::remove_file(file_in(&home, account));
     }
+}
+
+pub fn ok() {
+    ok_for(&default_account())
 }
 
 #[cfg(test)]
@@ -212,24 +258,55 @@ mod tests {
         }
     }
 
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("tf-limit-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn rec(d: &Path, acc: &str, text: &str, at: u64) -> bool {
+        record_in(d, acc, "a", text, at, 0, &z)
+    }
+
     #[test]
     fn backoff_grows_and_retries_stay_quiet() {
-        let dir = std::env::temp_dir().join(format!("tf-limit-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("TASKFLOW_HOME", &dir);
+        let dir = tmp("backoff");
         let n = now();
-        assert!(record_at("overloaded", n, 0, &z));
-        assert_eq!(read().unwrap().until, n + BASE_BACKOFF);
-        assert!(!record_at("overloaded", n + 5, 0, &z), "retry inside the window: no new record");
-        assert!(active().is_some());
+        assert!(rec(&dir, "a", "overloaded", n));
+        assert_eq!(read_in(&dir, "a", "a").unwrap().until, n + BASE_BACKOFF);
+        assert!(!rec(&dir, "a", "overloaded", n + 5), "retry inside the window: no new record");
         // after expiry the next hit doubles
         let later = n + BASE_BACKOFF + 1;
-        assert!(record_at("overloaded", later, 0, &z));
-        assert_eq!(read().unwrap().backoff, BASE_BACKOFF * 2);
+        assert!(rec(&dir, "a", "overloaded", later));
+        assert_eq!(read_in(&dir, "a", "a").unwrap().backoff, BASE_BACKOFF * 2);
         // a parsed reset time wins
-        assert!(record_at("resets 6:40pm (Europe/Athens)", NOON + 10 * 86400, 0, &z));
-        assert_eq!(read().unwrap().backoff, 0);
+        assert!(rec(&dir, "a", "resets 6:40pm (Europe/Athens)", later + 86400));
+        assert_eq!(read_in(&dir, "a", "a").unwrap().backoff, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn accounts_are_independent() {
+        let dir = tmp("indep");
+        let n = now();
+        assert!(rec(&dir, "a", "overloaded", n));
+        assert!(read_in(&dir, "b", "a").is_none());
+        assert!(rec(&dir, "b", "overloaded", n), "b has its own record");
+        fs::remove_file(file_in(&dir, "a")).unwrap();
+        assert!(read_in(&dir, "b", "a").is_some());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_record_moves_to_the_first_account() {
+        let dir = tmp("migrate");
+        fs::write(legacy_file(&dir), json!({"until": 99, "backoff": 0, "text": "old"}).to_string()).unwrap();
+        assert!(read_in(&dir, "b", "a").is_none(), "other accounts do not take it");
+        assert!(legacy_file(&dir).exists());
+        let l = read_in(&dir, "a", "a").unwrap();
+        assert_eq!((l.until, l.text.as_str()), (99, "old"));
+        assert!(!legacy_file(&dir).exists());
+        assert!(file_in(&dir, "a").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

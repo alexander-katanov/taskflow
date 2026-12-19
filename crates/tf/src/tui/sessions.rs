@@ -196,9 +196,20 @@ impl App {
     }
 
     pub(super) fn new_session(&mut self, name: &str, resume: Option<&str>) {
+        // several accounts: ask which one to open on (one account or none: no question)
+        if self.ask_account(AcctTarget::NewSession(name.to_string(), resume.map(String::from))) {
+            return;
+        }
+        self.new_session_on(name, resume, None);
+    }
+
+    pub(super) fn new_session_on(&mut self, name: &str, resume: Option<&str>, account: Option<&str>) {
         let Some(project) = self.cur_project() else { return self.no_project() };
         match session::create_extra(&project, Some(name), resume) {
             Ok(n) => {
+                if let Some(a) = account {
+                    let _ = session::set_account(&project, &n, Some(a));
+                }
                 self.sel_sess = Some(n.clone());
                 self.build_rows();
                 self.open_session_named(&n);
@@ -751,9 +762,18 @@ pub(super) fn terminal_rows(terms: &[String]) -> Vec<Row> {
 /// A session row `w` cells wide: unseen dot, live dot, the name; an extra session ends with ⧉ ↻ ✎ ✕ (main: ⧉ ↻ only),
 /// and its name is cut (…) to keep them on a narrow pane.
 pub(super) fn session_line(name: &str, w: usize, unseen: bool, live: bool) -> Line<'static> {
+    session_line_on(name, w, unseen, live, None)
+}
+
+/// `session_line` with the Claude account after the name (only with several accounts).
+pub(super) fn session_line_on(name: &str, w: usize, unseen: bool, live: bool, account: Option<&str>) -> Line<'static> {
     let extra = name != session::MAIN;
     let room = w.saturating_sub(SESS_MARK + SESS_BTNS);
-    let shown = truncate_name(name, room);
+    let full = match account {
+        Some(a) => format!("{name} · {a}"),
+        None => name.to_string(),
+    };
+    let shown = truncate_name(&full, room);
     let mut spans = vec![
         Span::styled(if unseen { "●" } else { " " }, Style::new().fg(Color::Yellow)),
         Span::styled(if live { "◉ " } else { "  " }, Style::new().fg(Color::Green)),
@@ -860,6 +880,80 @@ impl App {
         }
     }
 
+    /// `f` in the dispatcher view: the list of filters, the active one under the cursor.
+    pub(super) fn open_disp_pick(&mut self) {
+        let cur = self.spaces.get(self.cur).map(|s| s.project.name.clone()).unwrap_or_default();
+        let choices = dispatch_events::filter_choices(&dispatch_events::tail(300), &cur);
+        let at = choices.iter().position(|c| *c == self.disp_filter).unwrap_or(0);
+        self.disp_pick = Some((choices, at));
+    }
+
+    /// Keys of the filter list: ↑↓ move, enter picks (and saves), esc closes.
+    pub(super) fn disp_pick_key(&mut self, k: KeyEvent) {
+        let Some((choices, at)) = self.disp_pick.as_mut() else { return };
+        let last = choices.len().saturating_sub(1);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') => self.disp_pick = None,
+            KeyCode::Up | KeyCode::Char('k') => *at = at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1).min(last),
+            KeyCode::Home => *at = 0,
+            KeyCode::End => *at = last,
+            KeyCode::Enter => {
+                if let Some(f) = choices.get(*at).cloned() {
+                    let _ = store::write_atomic(&filter_path(), &f.name());
+                    self.disp_filter = f;
+                    self.scroll = 0;
+                    self.follow = true;
+                }
+                self.disp_pick = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Keys of the search input: text edits the query (the log follows), enter closes the input
+    /// and keeps the search, esc clears it and closes.
+    pub(super) fn disp_search_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Enter => self.disp_search_open = false,
+            KeyCode::Esc => {
+                self.disp_search.clear();
+                self.disp_search_open = false;
+            }
+            KeyCode::Backspace => {
+                self.disp_search.pop();
+            }
+            KeyCode::Char(c) if !k.modifiers.contains(KeyModifiers::CONTROL) => self.disp_search.push(c),
+            _ => return,
+        }
+        self.scroll = 0;
+        self.follow = true;
+    }
+
+    pub(super) fn draw_disp_pick(&self, f: &mut Frame, area: Rect) {
+        let Some((choices, at)) = self.disp_pick.as_ref() else { return };
+        let w = area.width.saturating_sub(8).min(50);
+        let h = (choices.len() as u16 + 2).min(area.height.saturating_sub(2));
+        let r = popup_rect(area, w, h, area.y + area.height.saturating_sub(h) / 2);
+        f.render_widget(Clear, r);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Yellow))
+            .title(" Dispatcher log — filter ")
+            .title_bottom(Line::from(" ↑↓ move · enter pick · esc cancel ").dim());
+        let items: Vec<ListItem> = choices
+            .iter()
+            .map(|c| {
+                let mark = if *c == self.disp_filter { "✓ " } else { "  " };
+                ListItem::new(format!("{mark}{}", c.label(self.sel.as_deref())))
+            })
+            .collect();
+        let list = List::new(items).block(block).highlight_style(Style::new().reversed()).highlight_symbol("› ");
+        let mut st = ListState::default();
+        st.select(Some(*at));
+        f.render_stateful_widget(list, r, &mut st);
+    }
+
     /// The right pane for the dispatcher: header, then the events, newest at the bottom.
     pub(super) fn draw_dispatcher(&mut self, f: &mut Frame, area: Rect) {
         let now = crate::phase::now();
@@ -873,13 +967,16 @@ impl App {
             lines.push(Line::styled("runs an older build than the installed tf: use the restart button", Style::new().fg(Color::Yellow)));
         }
         lines.push(Line::raw(""));
-        let cur = self.spaces.get(self.cur).map(|s| s.project.name.clone()).unwrap_or_default();
-        let ev = dispatch_events::filter_events(dispatch_events::tail(300), self.disp_filter, &cur);
+        let ev = dispatch_events::filter_events(dispatch_events::tail(300), &self.disp_filter, self.sel.as_deref());
+        let q = self.disp_search.clone();
+        let ev: Vec<_> = if q.is_empty() { ev } else { ev.into_iter().filter(|e| dispatch_events::matches(e, &q)).collect() };
         if ev.is_empty() {
-            lines.push(Line::styled("no events yet", Style::new().fg(Color::DarkGray)));
+            let t = if q.is_empty() { "no events yet" } else { "no matches" };
+            lines.push(Line::styled(t, Style::new().fg(Color::DarkGray)));
         }
         let w = area.width.saturating_sub(2).max(10) as usize;
         let pw = dispatch_events::project_col_width(&ev);
+        let mut cont: Vec<Option<(u16, &'static str)>> = vec![None; lines.len()];
         let indent = " ".repeat(dispatch_events::CLOCK_COLS + if pw > 0 { pw + 2 } else { 0 });
         for e in &ev {
             let color = match e.kind.as_str() {
@@ -891,33 +988,63 @@ impl App {
             let text = dispatch_events::event_line(e, pw);
             let chars: Vec<char> = text.chars().collect();
             let (c0, c1) = (dispatch_events::CLOCK_COLS, dispatch_events::CLOCK_COLS + if pw > 0 { pw + 2 } else { 0 });
-            for (i, ch) in chars.chunks(w).enumerate() {
+            // the first row is `w` wide; wrapped rows carry the indent, so they hold less
+            let rest_w = w.saturating_sub(indent.len()).max(1);
+            let mut pieces: Vec<&[char]> = vec![&chars[..chars.len().min(w)]];
+            pieces.extend(chars[chars.len().min(w)..].chunks(rest_w));
+            let hits = dispatch_events::match_ranges(&chars, &q);
+            let base = Style::new().fg(color);
+            let mut start = 0;
+            for (i, ch) in pieces.into_iter().enumerate() {
+                cont.push((i > 0).then_some((indent.len() as u16, "")));
+                let end = start + ch.len();
+                // the project name (first line only) gets its own (dim) colour
+                let dim = |g: usize| i == 0 && pw > 0 && g >= c0 && g < c1;
+                let mut spans: Vec<Span> = vec![];
                 if i > 0 {
-                    // the wrapped part is indented under the text; the chunk is `w` wide, so cut it to fit
-                    let s: String = ch.iter().collect();
-                    lines.push(Line::styled(format!("{indent}{s}"), Style::new().fg(color)));
-                } else if pw > 0 && ch.len() >= c1 {
-                    // first line: the project name gets its own (dim) colour
-                    let part = |a: usize, b: usize| ch[a..b].iter().collect::<String>();
-                    lines.push(Line::from(vec![
-                        Span::styled(part(0, c0), Style::new().fg(color)),
-                        Span::styled(part(c0, c1), Style::new().fg(Color::DarkGray)),
-                        Span::styled(part(c1, ch.len()), Style::new().fg(color)),
-                    ]));
-                } else {
-                    lines.push(Line::styled(ch.iter().collect::<String>(), Style::new().fg(color)));
+                    // the wrapped part is indented under the text
+                    spans.push(Span::styled(indent.clone(), base));
                 }
+                let mut run = String::new();
+                let mut run_st = base;
+                for (g, c) in (start..end).zip(ch.iter()) {
+                    let mut st = if dim(g) { Style::new().fg(Color::DarkGray) } else { base };
+                    if hits.iter().any(|(a, b)| g >= *a && g < *b) {
+                        st = st.bg(Color::Yellow).fg(Color::Black);
+                    }
+                    if st != run_st && !run.is_empty() {
+                        spans.push(Span::styled(std::mem::take(&mut run), run_st));
+                    }
+                    run_st = st;
+                    run.push(*c);
+                }
+                if !run.is_empty() {
+                    spans.push(Span::styled(run, run_st));
+                }
+                lines.push(Line::from(spans));
+                start = end;
             }
         }
         let h = area.height.saturating_sub(2);
         self.pane_lines = lines.len();
         self.pane_height = h;
-        if self.follow {
+        // a selection pins the scroll: new events must not move it
+        if self.follow && self.card_sel.is_none() {
             self.scroll = max_scroll(lines.len(), h, true) as u16;
         }
-        let title = format!(" dispatcher · {} · filter: {} ", dispatch_events::dot_label(dot), self.disp_filter.label(&cur));
-        let p = Paragraph::new(lines).block(Block::bordered().border_type(BorderType::Rounded).title(title)).scroll((self.scroll, 0));
+        self.wrap_cont = cont;
+        let mut title = format!(" dispatcher · {} · filter: {} ", dispatch_events::dot_label(dot), self.disp_filter.label(self.sel.as_deref()));
+        if !q.is_empty() {
+            title = format!("{}· search: {q} ", title);
+        }
+        let mut block = Block::bordered().border_type(BorderType::Rounded).title(title);
+        if self.disp_search_open {
+            block = block.title_bottom(Line::from(vec![Span::raw(format!(" /{q}")), Span::styled("▏", Style::new().fg(Color::Yellow)), Span::raw(" ")]).bold());
+        }
+        self.card_area = block.inner(area);
+        let p = Paragraph::new(lines).block(block).scroll((self.scroll, 0));
         f.render_widget(p, area);
+        self.apply_card_selection(f);
     }
 }
 
@@ -1091,3 +1218,94 @@ pub(super) fn key_bytes(k: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     out
 }
 
+
+/// Builds the account question. `limited` holds limited accounts with their reset time. A new
+/// session preselects the strategy's pick; moving main preselects the first free account after the first.
+pub(super) fn account_pick(
+    target: AcctTarget,
+    accs: &[crate::accounts::Account],
+    strat: crate::accounts::Strategy,
+    limited: &HashMap<usize, u64>,
+    rr: usize,
+) -> AcctPick {
+    let set: HashSet<usize> = limited.keys().copied().collect();
+    let labels = accs
+        .iter()
+        .enumerate()
+        .map(|(i, a)| match limited.get(&i) {
+            Some(u) => format!("{} (limited until {})", a.name, crate::limit::clock(*u)),
+            None => a.name.clone(),
+        })
+        .collect();
+    let sel = match target {
+        AcctTarget::MoveMain => (1..accs.len()).find(|i| !set.contains(i)).unwrap_or(1.min(accs.len().saturating_sub(1))),
+        AcctTarget::NewSession(..) => match crate::accounts::pick(strat, accs, &set, false, rr) {
+            crate::accounts::Pick::Use(i) => i,
+            crate::accounts::Pick::Wait => 0,
+        },
+    };
+    AcctPick { target, names: accs.iter().map(|a| a.name.clone()).collect(), labels, sel }
+}
+
+impl App {
+    /// Reset times of the limited accounts (index -> until).
+    fn limited_accounts(&self) -> HashMap<usize, u64> {
+        self.accounts.0.iter().enumerate().filter_map(|(i, a)| crate::limit::active_for(&a.name).map(|l| (i, l.until))).collect()
+    }
+
+    /// Opens the account question; false with one account or none (no question then).
+    pub(super) fn ask_account(&mut self, target: AcctTarget) -> bool {
+        if self.accounts.0.len() <= 1 {
+            return false;
+        }
+        let rr = if matches!(target, AcctTarget::NewSession(..)) && self.accounts.1 == crate::accounts::Strategy::Even { crate::accounts::next_rr() } else { 0 };
+        let pick = account_pick(target.clone(), &self.accounts.0, self.accounts.1, &self.limited_accounts(), rr);
+        let prompt = match target {
+            AcctTarget::NewSession(ref n, _) => format!("New session '{n}': which account? (up/down, enter; esc cancels)"),
+            AcctTarget::MoveMain => "Continue the main session on which account? (up/down, enter; esc cancels)".into(),
+        };
+        self.open_input(InputKind::Account(pick), prompt);
+        true
+    }
+
+    /// The account question was answered.
+    pub(super) fn account_chosen(&mut self, p: AcctPick) {
+        let acct = p.names.get(p.sel).cloned().unwrap_or_default();
+        match p.target {
+            AcctTarget::NewSession(name, resume) => self.new_session_on(&name, resume.as_deref(), Some(&acct)),
+            AcctTarget::MoveMain => self.move_main(&acct),
+        }
+    }
+
+    /// M on the main row: when the first account is limited, continue main on another one.
+    pub(super) fn ask_move_main(&mut self) {
+        if self.accounts.0.len() <= 1 {
+            return self.flash("only one account: nothing to move main to (tf help accounts)", false);
+        }
+        let first = &self.accounts.0[0];
+        if !self.limited_accounts().contains_key(&0) {
+            return self.flash(format!("main stays on {}: that account has limit left", first.name), false);
+        }
+        self.ask_account(AcctTarget::MoveMain);
+    }
+
+    fn move_main(&mut self, acct: &str) {
+        let Some(project) = self.cur_project() else { return self.no_project() };
+        let Some(a) = self.accounts.0.iter().find(|a| a.name == acct).cloned() else { return };
+        let id = session::claude_id(&project, session::MAIN).unwrap_or_default();
+        if !id.is_empty() && !crate::accounts::session_visible(&a, &id) {
+            return self.flash(format!("main's conversation is not visible to {acct}: share <config_dir>/projects between accounts (tf help accounts)"), true);
+        }
+        let first = self.accounts.0.first().is_some_and(|f| f.name == acct);
+        if let Err(e) = session::set_account(&project, session::MAIN, (!first).then_some(acct)) {
+            return self.flash(format!("{e:#}"), true);
+        }
+        // a running main restarts on the next open with the new account's env
+        let _ = session::stop_request(&project, session::MAIN);
+        if self.sess.as_ref().is_some_and(|a| a.name == session::MAIN) {
+            self.hide_session();
+        }
+        self.refresh_live();
+        self.flash(format!("main continues on {acct} (open it with c)"), false);
+    }
+}

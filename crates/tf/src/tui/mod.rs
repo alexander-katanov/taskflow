@@ -73,6 +73,9 @@ static KBD_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBo
 
 pub fn open(project: Option<&str>) -> Result<()> {
     let mut app = App::new(project)?;
+    if let Some(w) = crate::accounts::projects_warnings(&app.accounts.0).first() {
+        app.flash(format!("{w} (tf doctor)"), true);
+    }
     let mut term = ratatui::init();
     use ratatui::crossterm::{event as ev, execute};
     let _ = execute!(std::io::stdout(), ev::EnableBracketedPaste);
@@ -164,6 +167,35 @@ enum InputKind {
     Confirm(String, Action),
     /// second step of a new session / adoption: pick an existing conversation or paste an id
     Pick(PickState),
+    /// which Claude account: a new extra session, or moving the main session
+    Account(AcctPick),
+    /// settings: free text for an account row (the value is `field` of account `idx`; idx == len adds one)
+    AcctText(usize, AcctField),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AcctField {
+    Name,
+    Dir,
+}
+
+#[derive(Clone)]
+enum AcctTarget {
+    /// a new extra session with this name, resuming this conversation
+    NewSession(String, Option<String>),
+    /// continue the main session on the chosen account
+    MoveMain,
+}
+
+/// The account question: one line per account, the strategy's pick preselected.
+#[derive(Clone)]
+struct AcctPick {
+    target: AcctTarget,
+    /// account names, in list order
+    names: Vec<String>,
+    /// text shown for each (limited ones carry their reset time)
+    labels: Vec<String>,
+    sel: usize,
 }
 
 /// The conversation list of the second step. `new_name` = Some(name): a new extra session (esc / empty
@@ -191,6 +223,12 @@ struct App {
     show_closed: bool,
     /// which events the dispatcher view shows (key f); saved in tui-dispfilter
     disp_filter: dispatch_events::LogFilter,
+    /// the filter list opened by f in the dispatcher view: the choices and the cursor
+    disp_pick: Option<(Vec<dispatch_events::LogFilter>, usize)>,
+    /// the search of the dispatcher view (key /): the query, kept while it is applied; not saved
+    disp_search: String,
+    /// the search input at the bottom of the dispatcher pane is open
+    disp_search_open: bool,
     input: Option<Input>,
     /// the task form (E / n)
     form: Option<Form>,
@@ -253,6 +291,10 @@ struct App {
     live: Vec<session::LiveSession>,
     /// terminals running in tf server (names without the prefix)
     live_terms: Vec<session::LiveSession>,
+    /// Claude accounts and strategy from config.yml (re-read at every refresh)
+    accounts: (Vec<crate::accounts::Account>, crate::accounts::Strategy),
+    /// settings, Accounts rows: selected row (0 = strategy, 1.. = accounts, last = add)
+    acct_sel: usize,
     /// (project, session) -> `last_output` when it was last viewed
     last_seen: HashMap<(String, String), u64>,
     /// the selected session row (instead of a task)
@@ -277,11 +319,16 @@ sess_sel_text: String,
     /// the author line of the card shown (a link), when in view
     author_rect: Option<Rect>,
     /// what the selection was made on (task, scroll, area); a change drops the selection
-    card_sel_ctx: (Option<String>, u16, Rect),
+    card_sel_ctx: (View, Option<String>, u16, Rect),
     /// text under the selection, read from the screen at the last draw
     card_sel_text: String,
     /// the button was released: copy at the next draw
     copy_pending: bool,
+    /// per row of the log / dispatcher pane: for a row that continues a wrapped line, the indent
+    /// added for the wrap and what joins it to the row above (so a copy gives one line back)
+    wrap_cont: Vec<Option<(u16, &'static str)>>,
+    /// writes the selection to the clipboard (a test swaps it)
+    clip: fn(&str),
 }
 
 /// Leads of a project in the spaces list: `w:N` running now, plus `/M` (the dispatcher's limit) when
@@ -425,7 +472,13 @@ impl App {
             follow: true,
             show_backlog: false,
             show_closed: false,
-            disp_filter: dispatch_events::LogFilter::from_name(&fs::read_to_string(filter_path()).unwrap_or_default()),
+            disp_filter: {
+                let seen: Vec<String> = dispatch_events::tail(300).into_iter().filter_map(|e| e.project).collect();
+                dispatch_events::LogFilter::from_name(&fs::read_to_string(filter_path()).unwrap_or_default(), &seen)
+            },
+            disp_pick: None,
+            disp_search: String::new(),
+            disp_search_open: false,
             input: None,
             form: None,
             msg: None,
@@ -463,6 +516,8 @@ impl App {
             tools: None,
             live: vec![],
             live_terms: vec![],
+            accounts: crate::accounts::load(),
+            acct_sel: 0,
             last_seen: HashMap::new(),
             sel_sess: None,
             last_sess: HashMap::new(),
@@ -475,7 +530,9 @@ sess_sel_text: String::new(),
             help: None,
             help_max: Default::default(),
             author_rect: None,
-            card_sel_ctx: (None, 0, Rect::default()),
+            card_sel_ctx: (View::Card, None, 0, Rect::default()),
+            wrap_cont: vec![],
+            clip: copy_to_clipboard,
             card_sel_text: String::new(),
             copy_pending: false,
         };
@@ -507,6 +564,7 @@ sess_sel_text: String::new(),
     /// Re-reads all projects; plays a sound when something new is waiting for you.
     fn refresh(&mut self) {
         self.last_refresh = Instant::now();
+        self.accounts = crate::accounts::load();
         self.children.retain_mut(|c| !matches!(c.try_wait(), Ok(Some(_))));
         self.daemon_on = daemon::daemon_pid().is_some();
         self.outdated = crate::restart::old_parts(daemon::daemon_outdated(), session::outdated_server().is_some());

@@ -453,11 +453,15 @@ fn dispatcher_row_opens_a_read_only_view_and_cannot_be_closed_or_renamed() {
     // running and current: the button end only opens the view
     click(&mut app, 1 + (W - 1) as u16, 1 + 3);
     assert_eq!(app.view, View::Dispatcher);
-    // it draws: header + empty/real events
+    // it draws the view's own filter line; the header text and events come from the real dispatcher
+    // state of this machine (status/gh files, scrolled to the end), so they are not asserted here
+    // (the header content is covered in dispatch_events tests)
+    // (the filter is read from <home>/tui-dispfilter by App::new, so set it here)
+    app.disp_filter = dispatch_events::LogFilter::All;
     let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 20)).unwrap();
     t.draw(|f| app.draw_dispatcher(f, f.area())).unwrap();
     let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-    assert!(s.contains("filter: all") && s.contains("gh:"), "{s}");
+    assert!(s.contains("filter: all"), "{s}");
     // moving to a task leaves the view
     app.move_sel(1);
     assert_eq!(app.view, View::Card);
@@ -807,6 +811,25 @@ fn spaces_plus_button_opens_the_project_picker() {
     app.picker = None;
     click(&mut app, 3, 0); // on the word 'spaces': nothing
     assert!(app.picker.is_none());
+}
+
+#[test]
+fn project_picker_over_the_session_takes_the_keys() {
+    let mut app = app_with_sessions();
+    app.view = View::Session;
+    app.spaces_area = Rect::new(0, 0, 40, 4);
+    click(&mut app, 10, 0);
+    assert!(app.picker.is_some());
+    let sel = app.picker.as_ref().unwrap().sel;
+    for e in key("down") {
+        app.on_key(e);
+    }
+    assert_ne!(app.picker.as_ref().expect("still open").sel, sel, "down moved the picker");
+    for e in key("esc") {
+        app.on_key(e);
+    }
+    assert!(app.picker.is_none(), "esc closed the picker");
+    assert_eq!(app.view, View::Session);
 }
 
 fn conv(id: &str, title: &str) -> session::Conversation {
@@ -1270,7 +1293,8 @@ fn author_line_is_first_and_meta_has_no_author() {
 #[test]
 fn banner_click_asks_and_only_y_restarts() {
     let mut app = app_with_sessions();
-    // nothing old: a click on the banner row does nothing
+    // nothing old: a click on the banner row does nothing (App::new reads the real dispatcher state)
+    app.outdated.clear();
     app.banner_area = Rect::default();
     app.ask_restart_tf();
     assert!(app.input.is_none());
@@ -1386,4 +1410,242 @@ fn dispatcher_view_scrolls_up_and_releases_follow() {
     assert_eq!((app.scroll, app.follow), (77, false));
     app.scroll_by(10);
     assert_eq!((app.scroll, app.follow), (80, true), "back at the bottom: follow again");
+}
+
+thread_local! {
+    static CLIP: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+fn fake_clip(t: &str) {
+    CLIP.with(|c| c.borrow_mut().push(t.to_string()));
+}
+
+/// Sets TASKFLOW_HOME for the whole process, so it runs alone: cargo test dispatcher_drag -- --ignored
+#[test]
+#[ignore]
+fn dispatcher_drag_copies_joined_lines_and_pins_scroll() {
+    let home = std::env::temp_dir().join(format!("tf-dispsel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("TASKFLOW_HOME", &home);
+    let ev = |text: &str| dispatch_events::Event { ts: 1_700_000_000, kind: "system".into(), project: None, task: None, pr: None, text: text.into() };
+    let long = "x".repeat(150);
+    for i in 0..40 {
+        dispatch_events::emit(ev(&format!("event {i}")));
+    }
+    dispatch_events::emit(ev(&long));
+    let mut app = app_with_sessions();
+    app.clip = fake_clip;
+    app.view = View::Dispatcher;
+    let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    term.draw(|f| app.draw(f)).unwrap();
+    let a = app.card_area;
+    assert!(a.width > 10 && app.follow);
+    let m = |kind, column, row| MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE };
+    // a plain click copies nothing
+    app.on_mouse(m(MouseEventKind::Down(MouseButton::Left), a.x + 2, a.y + 2));
+    app.on_mouse(m(MouseEventKind::Up(MouseButton::Left), a.x + 2, a.y + 2));
+    term.draw(|f| app.draw(f)).unwrap();
+    assert!(CLIP.with(|c| c.borrow().is_empty()));
+    // drag over the last rows (the long event wraps)
+    let scroll = app.scroll;
+    app.on_mouse(m(MouseEventKind::Down(MouseButton::Left), a.x, a.y));
+    app.on_mouse(m(MouseEventKind::Drag(MouseButton::Left), 500, a.bottom() - 1));
+    // new events arrive mid-drag: the scroll stays
+    dispatch_events::emit(ev("late event"));
+    term.draw(|f| app.draw(f)).unwrap();
+    assert_eq!(app.scroll, scroll);
+    app.on_mouse(m(MouseEventKind::Up(MouseButton::Left), 500, a.bottom() - 1));
+    term.draw(|f| app.draw(f)).unwrap();
+    let copied = CLIP.with(|c| c.borrow().clone());
+    assert_eq!(copied.len(), 1);
+    assert!(copied[0].contains(&long), "wrapped pieces rejoin into one line: {}", copied[0]);
+    assert_eq!(app.scroll, scroll);
+    assert!(app.msg.as_ref().is_some_and(|m| m.0.starts_with("copied ")));
+}
+
+// ---- several Claude accounts ----
+
+fn acct(name: &str, dir: &str, chrome: bool) -> crate::accounts::Account {
+    crate::accounts::Account { name: name.into(), config_dir: dir.into(), chrome }
+}
+
+fn two_accounts() -> Vec<crate::accounts::Account> {
+    vec![acct("main", "~/.claude", true), acct("second", "~/.claude-2", false), acct("third", "~/.claude-3", false)]
+}
+
+#[test]
+fn account_question_preselects_the_strategy_pick_and_shows_limits() {
+    use crate::accounts::Strategy;
+    let accs = two_accounts();
+    let target = || AcctTarget::NewSession("w".into(), None);
+    let none = HashMap::new();
+    assert_eq!(account_pick(target(), &accs, Strategy::First, &none, 0).sel, 0);
+    assert_eq!(account_pick(target(), &accs, Strategy::Others, &none, 0).sel, 1);
+    // first limited: first strategy moves on, and the label carries the reset time
+    let lim = HashMap::from([(0usize, 1_800_000_000u64)]);
+    let p = account_pick(target(), &accs, Strategy::First, &lim, 0);
+    assert_eq!(p.sel, 1);
+    assert!(p.labels[0].starts_with("main (limited until ") && p.labels[1] == "second", "{:?}", p.labels);
+    // moving main: the first free account after the first
+    let lim = HashMap::from([(0usize, 1u64), (1usize, 2u64)]);
+    assert_eq!(account_pick(AcctTarget::MoveMain, &accs, Strategy::First, &lim, 0).sel, 2);
+}
+
+#[test]
+fn extra_session_asks_the_account_only_with_several() {
+    let mut app = app_with_sessions();
+    app.accounts = (vec![acct("only", "", false)], Default::default());
+    assert!(!app.ask_account(AcctTarget::NewSession("w".into(), None)), "one account: no question");
+    assert!(app.input.is_none());
+    app.accounts = (two_accounts(), Default::default());
+    assert!(app.ask_account(AcctTarget::NewSession("w".into(), None)));
+    tpress(&mut app, "down");
+    let Some(InputKind::Account(p)) = app.input.as_ref().map(|i| &i.kind) else { panic!("account question") };
+    assert_eq!((p.sel, p.names.len()), (1, 3));
+    tpress(&mut app, "esc");
+    assert!(app.input.is_none());
+}
+
+#[test]
+fn main_move_needs_several_accounts_and_a_limited_first() {
+    let mut app = app_with_sessions();
+    app.accounts = (vec![acct("only", "", false)], Default::default());
+    app.ask_move_main();
+    assert!(app.input.is_none() && app.msg.is_some());
+    app.accounts = (two_accounts(), Default::default());
+    app.ask_move_main(); // the first is not limited (no limit records in a clean home)
+    assert!(app.input.is_none() || matches!(app.input.as_ref().unwrap().kind, InputKind::Account(_)));
+}
+
+#[test]
+fn sessions_list_shows_the_account() {
+    let text = |l: &Line| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>();
+    let l = text(&session_line_on("research", W, false, false, Some("second")));
+    assert!(l.contains("research · second"), "{l}");
+    assert_eq!(text(&session_line_on("research", W, false, false, None)), text(&session_line("research", W, false, false)));
+}
+
+#[test]
+fn settings_accounts_tab_edits_config_and_keeps_other_keys() {
+    let home = std::env::temp_dir().join(format!("tf-acct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("TASKFLOW_HOME", &home);
+    std::fs::write(home.join("config.yml"), "stats_repo: me/x\n").unwrap();
+    let mut app = app_with_sessions();
+    app.accounts = Default::default();
+    app.settings = Some(0);
+    tpress(&mut app, "v");
+    assert_eq!(app.settings_tab, ACCT_TAB);
+    // add an account: name, then dir
+    tpress(&mut app, "down");
+    tpress(&mut app, "text:n");
+    for e in key("text:work").into_iter().chain(key("enter")) {
+        app.on_key(e);
+    }
+    assert!(matches!(app.input.as_ref().map(|i| &i.kind), Some(InputKind::AcctText(0, AcctField::Dir))), "{:?}", app.msg);
+    for e in key("text:~/.claude-work").into_iter().chain(key("enter")) {
+        app.on_key(e);
+    }
+    let text = std::fs::read_to_string(home.join("config.yml")).unwrap();
+    assert!(text.contains("stats_repo: me/x") && text.contains("name: work") && text.contains("config_dir: ~/.claude-work"), "{text}");
+    // chrome flag and strategy
+    tpress(&mut app, "text:c");
+    tpress(&mut app, "up");
+    tpress(&mut app, "right");
+    let (accs, strat) = crate::accounts::load();
+    assert!(accs[0].chrome);
+    assert_eq!(strat, crate::accounts::Strategy::Others);
+    assert!(std::fs::read_to_string(home.join("config.yml")).unwrap().contains("stats_repo: me/x"));
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[test]
+fn dispatcher_filter_modal_keys() {
+    let mut app = app_with_sessions();
+    app.view = View::Dispatcher;
+    app.disp_filter = dispatch_events::LogFilter::Errors;
+    app.open_disp_pick();
+    let (choices, at) = app.disp_pick.clone().expect("open");
+    assert_eq!(choices[at], dispatch_events::LogFilter::Errors, "opens on the current filter");
+    let press = |app: &mut App, s: &str| {
+        for e in key(s) {
+            app.on_key(e);
+        }
+    };
+    // esc closes without a change
+    press(&mut app, "down");
+    press(&mut app, "esc");
+    assert!(app.disp_pick.is_none());
+    assert_eq!(app.disp_filter, dispatch_events::LogFilter::Errors);
+    // up/down move, enter picks; the other keys do not leak to the board
+    app.open_disp_pick();
+    press(&mut app, "down");
+    press(&mut app, "enter");
+    assert!(app.disp_pick.is_none());
+    assert_eq!(app.disp_filter, choices[at + 1]);
+    assert_eq!(app.view, View::Dispatcher);
+    // at the ends the cursor stays
+    app.open_disp_pick();
+    press(&mut app, "home");
+    press(&mut app, "up");
+    assert_eq!(app.disp_pick.as_ref().unwrap().1, 0);
+    press(&mut app, "esc");
+}
+
+#[test]
+fn dispatcher_filter_modal_draws_with_the_current_one_marked() {
+    let mut app = app_with_sessions();
+    app.disp_filter = dispatch_events::LogFilter::Github;
+    app.open_disp_pick();
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+    t.draw(|f| app.draw_disp_pick(f, f.area())).unwrap();
+    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("✓ github") && s.contains("errors") && s.contains("leads"), "{s}");
+}
+
+#[test]
+fn dispatcher_search_keys() {
+    let mut app = app_with_sessions();
+    app.view = View::Dispatcher;
+    let press = |app: &mut App, s: &str| {
+        for e in key(s) {
+            app.on_key(e);
+        }
+    };
+    press(&mut app, "text:/");
+    assert!(app.disp_search_open && app.disp_search.is_empty());
+    // typed keys edit the query and do not reach the board (q would quit)
+    for c in ["q", "A", "b"] {
+        press(&mut app, &format!("text:{c}"));
+    }
+    assert_eq!(app.disp_search, "qAb");
+    assert!(!app.quit);
+    press(&mut app, "bs");
+    assert_eq!(app.disp_search, "qA");
+    // enter closes the input, the search stays; / reopens with the last query
+    press(&mut app, "enter");
+    assert!(!app.disp_search_open && app.disp_search == "qA");
+    press(&mut app, "text:/");
+    assert!(app.disp_search_open && app.disp_search == "qA");
+    // esc in the input clears and closes
+    press(&mut app, "esc");
+    assert!(!app.disp_search_open && app.disp_search.is_empty());
+    // esc with a search applied and no input clears it
+    app.disp_search = "x".into();
+    press(&mut app, "esc");
+    assert!(app.disp_search.is_empty());
+}
+
+#[test]
+fn dispatcher_search_draws_title_input_and_no_matches() {
+    let mut app = app_with_sessions();
+    app.view = View::Dispatcher;
+    app.disp_search = "zzq-none".into();
+    app.disp_search_open = true;
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("search: zzq-none") && s.contains("no matches") && s.contains("/zzq-none▏"), "{s}");
 }

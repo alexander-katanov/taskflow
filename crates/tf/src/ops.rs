@@ -161,7 +161,8 @@ pub fn todo(t: &mut Tracker, id: &str, who: &str) -> Result<String> {
     let id = change_status(t, id, "todo", who, None, false)?;
     let ob = t.open_blockers(t.get(&id)?);
     Ok(if ob.is_empty() {
-        match crate::limit::reason() {
+        let chrome = t.get(&id).map(|c| crate::browser::needs_chrome(c, &t.project.card)).unwrap_or(false);
+        match crate::accounts::wait_reason(chrome) {
             Some(why) => format!("{id} → ToDo, queued: {why}"),
             None => format!("{id} → ToDo"),
         }

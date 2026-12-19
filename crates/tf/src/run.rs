@@ -1203,7 +1203,7 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
     // A pause request left by an earlier run is stale; drop it now, before preparing, so that a
     // request made while this run prepares is kept (and honoured before the lead starts).
     if !opts.dry_run && !opts.force {
-        if let Some(why) = crate::limit::reason() {
+        if let Some(why) = crate::accounts::wait_reason(crate::browser::needs_chrome(&card, &t.project.card)) {
             bail!("{id}: {why}; not started (--force to try anyway)");
         }
     }
@@ -1264,6 +1264,32 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
 
     // the delivery phase is a short job of its own and doesn't need the lead's conversation
     let session = (!opts.deliver).then(|| lead_session(&card, opts.fresh));
+    // several accounts: the strategy picks one for this run (a continued session stays on its own
+    // account unless that is limited and the session file is visible elsewhere); 0/1: as before
+    let (accs, strat) = crate::accounts::load();
+    let mut account: Option<crate::accounts::Account> = None;
+    if accs.len() > 1 {
+        use crate::accounts::{pick, pick_resume, Pick};
+        let need = crate::browser::needs_chrome(&card, &t.project.card);
+        let lim = crate::accounts::limited_set(&accs);
+        let rr = if opts.dry_run { 0 } else { crate::accounts::next_rr() };
+        let chosen = match &session {
+            Some(LeadSession::Continue(sid)) => {
+                let prev = card.front.get("lead_account").and_then(|n| accs.iter().position(|a| a.name == n)).unwrap_or(0);
+                pick_resume(strat, &accs, &lim, need, rr, prev, &|a| crate::accounts::session_visible(a, sid))
+            }
+            _ => pick(strat, &accs, &lim, need, rr),
+        };
+        match chosen {
+            Pick::Use(i) => account = Some(accs[i].clone()),
+            Pick::Wait if opts.force => account = accs.first().cloned(),
+            Pick::Wait => {
+                let why = crate::accounts::wait_reason(need).unwrap_or_else(|| "usage limit on its account, session not visible on another one".into());
+                bail!("{id}: {why}; not started (--force to try anyway)");
+            }
+        }
+    }
+    let limit_name = account.as_ref().map(|a| a.name.clone()).unwrap_or_else(crate::limit::default_account);
     let mut user_prompt = match &session {
         Some(LeadSession::Continue(_)) => {
             let since = since_last_run(&card);
@@ -1362,6 +1388,13 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
              safety rules in your instructions. Subagents do not get the browser through you: do the browser steps yourself.",
         );
     }
+    if let Some(a) = &account {
+        user_prompt.push_str(&format!(
+            "\n\nAccount: {} (Claude in Chrome is {} on this account).",
+            a.name,
+            if a.chrome { "available" } else { "not available" }
+        ));
+    }
     let agent_prompt = |name: &str, builtin: &str, off: &crate::tools::RoleOff| {
         let mut p = prompt(name, builtin);
         if let Some(line) = crate::tools::turned_off_line(off, "worker", false) {
@@ -1442,6 +1475,9 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
             args[1].push_str(&git_block(&mut t, false));
         }
         println!("cwd: {}", ws.cwd.display());
+        if let Some(a) = &account {
+            println!("account: {} (CLAUDE_CONFIG_DIR {})", a.name, a.env_dir().unwrap_or_else(|| "unset".into()));
+        }
         println!("claude {}", args.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" "));
         return Ok(());
     }
@@ -1470,7 +1506,11 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
         c.front.set_raw("lead_using_auto", if pick.auto { "yes" } else { "" });
         c.front.set_raw("model_switch", "");
         c.front.set_raw("lead_browser", if chrome { "chrome" } else { "" });
+        if let Some(a) = &account {
+            c.front.set_raw("lead_account", &a.name);
+        }
     }
+    let how = if let Some(a) = &account { format!("{how}, account {}", a.name) } else { how.to_string() };
     let how = if pick.auto { format!("{how}, {} (auto)", pick.label().trim_end_matches(" (auto)")) } else { how.to_string() };
     if opts.deliver {
         let c = t.get_mut(&id)?;
@@ -1546,6 +1586,9 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
         cmd.env("MCP_TOOL_TIMEOUT", "300000");
     }
     scrub_claude_env(&mut cmd);
+    if let Some(a) = &account {
+        crate::accounts::apply_env(&mut cmd, a);
+    }
     if let Some(LeadSession::New(sid) | LeadSession::Continue(sid)) = &session {
         cmd.env("CLAUDE_SESSION_ID", sid);
     }
@@ -1644,8 +1687,8 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
     // the account's usage limit: not a failure and not a "stopped without a hand-off"; the dispatcher
     // holds every lead until the reset and then continues this session
     if let (false, Some(text)) = (paused, &limit_hit) {
-        let first = crate::limit::record(text);
-        let until = crate::limit::active().map(|l| l.until).unwrap_or(0);
+        let first = crate::limit::record_for(&limit_name, text);
+        let until = crate::limit::active_for(&limit_name).map(|l| l.until).unwrap_or(0);
         crate::phase::write(&t, &id, crate::phase::LIMIT, &crate::limit::clock(until), me, 0);
         if first {
             let mut t = Tracker::load(t.project.clone())?;
@@ -1658,7 +1701,7 @@ pub fn run(mut t: Tracker, id: &str, opts: RunOpts) -> Result<()> {
         return Ok(());
     }
     if !paused && !opts.dry_run {
-        crate::limit::ok();
+        crate::limit::ok_for(&limit_name);
     }
 
     if paused {

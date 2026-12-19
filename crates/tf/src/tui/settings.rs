@@ -21,7 +21,9 @@ pub(super) const SETTINGS: &[(&str, &[&str])] = &[
     ("reviewer_effort", REVIEWER_EFFORTS),
     ("archive_after", &["off", "1", "2", "3", "4", "5", "7", "10", "14"]),
 ];
-pub(super) const TABS: &[&str] = &["General", "Auto model", "Tools"];
+pub(super) const TABS: &[&str] = &["General", "Auto model", "Tools", "Accounts"];
+pub(super) const ACCT_TAB: usize = 3;
+const STRATEGIES: &[&str] = &["first", "others", "even"];
 const RISK_ROWS: &[&str] = &["not rated", "low", "medium", "high"];
 
 /// Where each tab label sits in the tab bar: (start, end) columns relative to the popup's inner area.
@@ -102,7 +104,11 @@ impl App {
             KeyCode::Char('g') => return self.settings_tab_go(0),
             KeyCode::Char('a') => return self.settings_tab_go(1),
             KeyCode::Char('t') => return self.settings_tab_go(2),
+            KeyCode::Char('v') => return self.settings_tab_go(ACCT_TAB),
             _ => {}
+        }
+        if self.settings_tab == ACCT_TAB {
+            return self.accounts_key(k);
         }
         if self.settings_tab == 1 {
             return self.auto_key(k);
@@ -126,6 +132,109 @@ impl App {
         } else {
             self.settings_tab = tab;
         }
+    }
+
+    /// Writes accounts and strategy into config.yml (other keys stay) and re-reads them.
+    pub(super) fn save_accounts(&mut self, accs: Vec<crate::accounts::Account>, strat: crate::accounts::Strategy) {
+        match crate::accounts::save(&accs, strat) {
+            Ok(()) => self.accounts = (accs, strat),
+            Err(e) => self.flash(format!("{e:#}"), true),
+        }
+    }
+
+    /// Keys of the Accounts tab: row 0 is account_strategy, then one row per account, then "add".
+    pub(super) fn accounts_key(&mut self, k: KeyEvent) {
+        let (mut accs, mut strat) = self.accounts.clone();
+        let n = accs.len() + 2;
+        let r = self.acct_sel.min(n - 1);
+        match k.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') => self.settings_tab = 0,
+            KeyCode::Up | KeyCode::Char('k') => self.acct_sel = (r + n - 1) % n,
+            KeyCode::Down | KeyCode::Char('j') => self.acct_sel = (r + 1) % n,
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') if r == 0 => {
+                let d = if matches!(k.code, KeyCode::Left | KeyCode::Char('h')) { -1 } else { 1 };
+                let i = STRATEGIES.iter().position(|s| *s == strat.name()).unwrap_or(0) as i32;
+                strat = crate::accounts::Strategy::parse(STRATEGIES[(i + d).rem_euclid(STRATEGIES.len() as i32) as usize]);
+                self.save_accounts(accs, strat);
+            }
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Char('c') if r >= 1 && r <= accs.len() => {
+                accs[r - 1].chrome = !accs[r - 1].chrome;
+                self.save_accounts(accs, strat);
+            }
+            KeyCode::Char('x') if r >= 1 && r <= accs.len() => {
+                accs.remove(r - 1);
+                self.acct_sel = r.min(accs.len() + 1);
+                self.save_accounts(accs, strat);
+            }
+            KeyCode::Enter | KeyCode::Char('n') if r >= 1 => {
+                let idx = if matches!(k.code, KeyCode::Char('n')) { accs.len() } else { r - 1 };
+                let cur = accs.get(idx).map(|a| a.name.clone()).unwrap_or_default();
+                let mut inp = Input::new(InputKind::AcctText(idx, AcctField::Name), "Account name".into());
+                inp.set(cur);
+                self.input = Some(inp);
+            }
+            _ => {}
+        }
+    }
+
+    /// An account text was entered: the name step stores the name and asks the config dir next.
+    pub(super) fn acct_text(&mut self, idx: usize, field: AcctField, text: &str) {
+        let (mut accs, strat) = self.accounts.clone();
+        let text = text.trim().to_string();
+        match field {
+            AcctField::Name => {
+                if text.is_empty() {
+                    return self.flash("account name is empty", true);
+                }
+                if accs.iter().enumerate().any(|(i, a)| i != idx && a.name == text) {
+                    return self.flash(format!("there is already an account '{text}'"), true);
+                }
+                if idx >= accs.len() {
+                    accs.push(crate::accounts::Account { name: text.clone(), ..Default::default() });
+                } else {
+                    accs[idx].name = text.clone();
+                }
+                let idx = idx.min(accs.len() - 1);
+                let dir = accs[idx].config_dir.clone();
+                self.save_accounts(accs, strat);
+                let mut inp = Input::new(InputKind::AcctText(idx, AcctField::Dir), format!("Config dir of {text} (empty or ~/.claude = the default one)"));
+                inp.set(dir);
+                self.input = Some(inp);
+            }
+            AcctField::Dir => {
+                if let Some(a) = accs.get_mut(idx) {
+                    a.config_dir = text;
+                    self.save_accounts(accs, strat);
+                }
+            }
+        }
+    }
+
+    /// Lines of the Accounts tab.
+    fn accounts_lines(&self) -> Vec<Line<'static>> {
+        let dim = Style::new().dim();
+        let (accs, strat) = &self.accounts;
+        let r = self.acct_sel.min(accs.len() + 1);
+        let mut lines = vec![
+            Line::styled(" Global (config.yml): tf spreads runs over these Claude accounts. `tf help accounts` says how to set one up.", dim),
+            Line::raw(""),
+        ];
+        let v = if r == 0 { format!("‹ {} ›", strat.name()) } else { format!("  {}  ", strat.name()) };
+        lines.push(Line::from(vec![
+            Span::raw(format!(" {:<17}", "account_strategy")),
+            Span::styled(format!("{v:<12}"), if r == 0 { Style::new().reversed().bold() } else { Style::new().bold() }),
+            Span::styled("  first: the first until limited · others: keep the first for main · even: round robin", dim),
+        ]));
+        for (i, a) in accs.iter().enumerate() {
+            let dir = if a.config_dir.is_empty() { "(default)" } else { a.config_dir.as_str() };
+            let line = format!(" {:<17}{:<16}{:<28}chrome: {}", "account", a.name, dir, if a.chrome { "yes" } else { "no" });
+            lines.push(if r == i + 1 { Line::styled(line, Style::new().reversed()) } else { Line::raw(line) });
+        }
+        let add = " + add an account (n)";
+        lines.push(if r == accs.len() + 1 { Line::styled(add, Style::new().reversed()) } else { Line::raw(add) });
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(" ↑↓ row · ←→ change · enter edit · n new · x remove · c chrome (saved at once) · esc back", dim));
+        lines
     }
 
     /// Keys of the Auto model tab: ↑↓ risk row, ←→ column, space / enter cycles and saves.
@@ -218,6 +327,11 @@ impl App {
             .title(Line::from(format!(" {} settings ", p.name)).bold())
             .title_bottom(Line::from(" ↑↓ select · ←→ change (saved at once) · tab / g a t switch tab · esc close ").dim());
         let mut lines = vec![self.tab_bar(), Line::raw("")];
+        if self.settings_tab == ACCT_TAB {
+            lines.extend(self.accounts_lines());
+            f.render_widget(Paragraph::new(lines).block(block), r);
+            return;
+        }
         if self.settings_tab == 1 {
             lines.extend(self.auto_lines(p));
             f.render_widget(Paragraph::new(lines).block(block), r);

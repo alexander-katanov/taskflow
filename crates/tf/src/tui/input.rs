@@ -283,6 +283,21 @@ impl App {
             }
             return;
         }
+        if let InputKind::Account(p) = &mut inp.kind {
+            let n = p.names.len().max(1);
+            match k.code {
+                KeyCode::Up | KeyCode::Char('k') => p.sel = (p.sel + n - 1) % n,
+                KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1) % n,
+                KeyCode::Esc => self.input = None,
+                KeyCode::Enter => {
+                    let p = p.clone();
+                    self.input = None;
+                    self.account_chosen(p);
+                }
+                _ => {}
+            }
+            return;
+        }
         if let InputKind::Pick(st) = &mut inp.kind {
             let n = st.convs.len();
             match k.code {
@@ -363,10 +378,11 @@ impl App {
             InputKind::NewTerminal => self.new_terminal(&text),
             InputKind::RenameTerminal(from) => self.rename_terminal(&from, &text),
             InputKind::Close(id) => self.act(|t| ops::close(t, &id, Some(&text), WHO)),
+            InputKind::AcctText(idx, field) => self.acct_text(idx, field, &text),
             _ if text.is_empty() => self.flash("empty — nothing sent", true),
             InputKind::Answer(id) => self.act(|t| ops::answer(t, &id, &text, WHO)),
             InputKind::Reject(id) => self.act(|t| ops::reject(t, &id, &text, WHO)),
-            InputKind::Confirm(..) | InputKind::Pick(..) => {}
+            InputKind::Confirm(..) | InputKind::Pick(..) | InputKind::Account(..) => {}
         }
     }
 

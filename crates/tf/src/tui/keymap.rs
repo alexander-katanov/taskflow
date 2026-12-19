@@ -140,13 +140,15 @@ pub(super) const KEYS: &[Key] = &[
     key(Task, "o", "o", "open author", "open the session that created the task (also: click the author line on the card)").button(),
     // ---- sessions list
     key(Sessions, "enter", "", "open", "open the selected session in the right pane").bar(1),
-    key(Sessions, "f", "f", "log filter", "dispatcher log: cycle all → this project → important only (saved)"),
+    key(Sessions, "f", "f", "log filter", "dispatcher log: pick what to show (all, important, errors, leads, github, system, task, one project); saved"),
+    key(Sessions, "/", "/", "log search", "dispatcher log: search lines by text, task, project or PR (enter keeps it, esc clears it)"),
     key(Sessions, "N", "N", "new session", "start an extra named session (also: the [+] button)").button(),
     key(Sessions, "T", "T", "new terminal", "start a plain shell terminal of the project (also: the [+] in TERMINALS)").button(),
     key(Sessions, "R", "R", "rename", "rename the selected session (also: ✎)").button(),
     key(Sessions, "Y", "Y", "copy command", "copy the command that resumes the session (also: ⧉)").button(),
     key(Sessions, "X", "X", "restart", "restart the session (also: ↻)").button(),
     key(Sessions, "x", "x", "close session", "DANGER: close the selected session (also: ×)").button(),
+    key(MainRow, "M", "M", "move to account", "first account limited: continue main on another account (several accounts)"),
     key(MainRow, "A", "A", "adopt conversation", "attach an existing claude conversation to the main session").bar(2),
     // ---- inside a session
     key(SessionPane, "ctrl+]", "", "back to the board", "hide the session; every other key goes to claude").bar(1),
@@ -155,7 +157,8 @@ pub(super) const KEYS: &[Key] = &[
     // ---- settings
     key(Settings, "↑ ↓ / j k", "jk", "row", "select a setting"),
     key(Settings, "← → / h l / space", "hl ", "change", "change the value of the row"),
-    key(Settings, "tab / shift+tab, g a t", "gat", "tab", "General · Auto model · Tools"),
+    key(Settings, "tab / shift+tab, g a t v", "gatv", "tab", "General · Auto model · Tools · Accounts"),
+    key(Settings, "n / x / c (Accounts tab)", "nxc", "account", "new / remove / chrome flag of the selected account"),
     key(Settings, "esc / enter / q / e", "qe", "close", "close the settings"),
     // ---- tools
     key(Tools, "↑ ↓ / j k, ← → / h l", "jkhl", "move", "move over the tool rows and role columns"),
@@ -177,6 +180,7 @@ pub(super) const KEYS: &[Key] = &[
     key(Picker, "enter / ← / backspace", "", "open / up", "enter a folder / go to the parent"),
     key(Picker, "~ and /", "", "jump", "go to the home folder / the root (when the filter is empty)"),
     key(Picker, "typing", "", "filter", "narrow the list; esc cancels"),
+    key(Picker, "↑ ↓ / j k, enter, esc", "", "log filter", "in the dispatcher log filter list: move, pick, close without a change"),
     // ---- help
     key(Help, "↑ ↓ / j k, PgUp / PgDn", "", "scroll", "scroll this page"),
     key(Help, "esc / ? / q", "", "close", "close this page"),

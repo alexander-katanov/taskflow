@@ -271,6 +271,9 @@ pub fn adopt_main(project: &str, id: &str) -> Result<Option<String>> {
 pub fn rename_extra(project: &str, from: &str, to: &str) -> Result<()> {
     rename_in(&extras_file(project)?, from, to)?;
     let to = to.trim();
+    if let Some(a) = recorded_account(project, from) {
+        let _ = set_account(project, from, None).and_then(|_| set_account(project, to, Some(&a)));
+    }
     if UnixStream::connect(socket_path()).is_ok() {
         let _ = request(b'M', json!({"project": project, "from": from, "to": to}).to_string().as_bytes());
     }
@@ -285,10 +288,60 @@ pub fn close_extra(project: &str, name: &str) -> Result<()> {
     }
     // forget it first, so an exiting process can't be re-attached meanwhile
     close_in(&path, name)?;
+    if recorded_account(project, name).is_some() {
+        let _ = set_account(project, name, None);
+    }
     if UnixStream::connect(socket_path()).is_ok() {
         let _ = request(b'K', json!({"project": project, "name": name}).to_string().as_bytes());
     }
     Ok(())
+}
+
+// ---------- Claude account of a session ----------
+
+fn accounts_file(project: &str) -> Result<PathBuf> {
+    Ok(tf_core::find_project(Some(project))?.dir.join("session_accounts.json"))
+}
+
+fn read_accounts(path: &Path) -> std::collections::BTreeMap<String, String> {
+    fs::read_to_string(path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+}
+
+/// The account name stored for a session (main or an extra), if any.
+pub fn recorded_account(project: &str, name: &str) -> Option<String> {
+    read_accounts(&accounts_file(project).ok()?).get(name).cloned()
+}
+
+/// Stores the account a session runs on; `None` forgets it.
+pub fn set_account(project: &str, name: &str, account: Option<&str>) -> Result<()> {
+    let path = accounts_file(project)?;
+    let mut m = read_accounts(&path);
+    match account {
+        Some(a) => m.insert(name.to_string(), a.to_string()),
+        None => m.remove(name),
+    };
+    store::write_atomic(&path, &(serde_json::to_string_pretty(&m)? + "\n"))
+}
+
+/// The account a session runs on. Main is always the first account unless the user moved it; with
+/// 0 or 1 accounts there is nothing to choose (None: the env stays as it is).
+pub fn account_of(recorded: Option<&str>, accs: &[crate::accounts::Account]) -> Option<crate::accounts::Account> {
+    if accs.len() <= 1 {
+        return None;
+    }
+    recorded.and_then(|n| accs.iter().find(|a| a.name == n)).or_else(|| accs.first()).cloned()
+}
+
+pub fn account_for(project: &str, name: &str, accs: &[crate::accounts::Account]) -> Option<crate::accounts::Account> {
+    if accs.len() <= 1 {
+        return None;
+    }
+    account_of(recorded_account(project, name).as_deref(), accs)
+}
+
+/// Account name to show next to a session, only with several accounts.
+pub fn account_label(project: &str, name: &str, accs: &[crate::accounts::Account]) -> Option<String> {
+    account_for(project, name, accs).map(|a| a.name)
 }
 
 // ---------- terminals: registry ----------
@@ -1009,7 +1062,11 @@ pub fn resume_command(project: &str, name: &str) -> Result<String> {
     // <config>/projects/<folder>/<id>.jsonl
     let base = tr.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf);
     let default = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude");
-    let config = base.filter(|b| *b != default);
+    let mut config = base.filter(|b| *b != default);
+    // several accounts: the session's own account decides the config dir
+    if let Some(a) = account_for(project, name, &crate::accounts::load().0) {
+        config = a.env_dir().map(PathBuf::from);
+    }
     let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| "claude".into());
     Ok(format_resume_command(&cwd, config.as_deref(), project, &cmd, &id))
 }
@@ -1187,7 +1244,8 @@ fn start(project: &str, name: &str, cols: u16, rows: u16) -> Result<Session> {
         install_skill(&h.join(".claude/skills/taskflow"), &|m| slog(m));
     }
     let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| "claude".into());
-    spawn(project, name, &cmd, args, &cwd, None, cols, rows)
+    let acct = account_for(project, name, &crate::accounts::load().0);
+    spawn_as(project, name, &cmd, args, &cwd, None, cols, rows, acct.as_ref())
 }
 
 const SKILL: &str = include_str!("../../../skill/taskflow/SKILL.md");
@@ -1257,6 +1315,12 @@ fn shell() -> String {
 /// shell: no TF_AS, record deleted if the shell exits by itself).
 #[allow(clippy::too_many_arguments)]
 fn spawn(project: &str, name: &str, cmd: &str, args: Vec<String>, cwd: &Path, terminals: Option<PathBuf>, cols: u16, rows: u16) -> Result<Session> {
+    spawn_as(project, name, cmd, args, cwd, terminals, cols, rows, None)
+}
+
+/// `spawn` on a Claude account: its `CLAUDE_CONFIG_DIR` (unset for the default dir). None: the env as is.
+#[allow(clippy::too_many_arguments)]
+fn spawn_as(project: &str, name: &str, cmd: &str, args: Vec<String>, cwd: &Path, terminals: Option<PathBuf>, cols: u16, rows: u16, acct: Option<&crate::accounts::Account>) -> Result<Session> {
     let cmd = cmd.to_string();
     let (mut master, mut slave): (RawFd, RawFd) = (0, 0);
     let mut ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
@@ -1294,6 +1358,9 @@ fn spawn(project: &str, name: &str, cmd: &str, args: Vec<String>, cwd: &Path, te
         c.env_remove("TF_AS");
     }
     crate::run::scrub_claude_env(&mut c);
+    if let Some(a) = acct {
+        crate::accounts::apply_env(&mut c, a);
+    }
     unsafe {
         c.pre_exec(|| {
             // own session with the PTY as its controlling terminal
@@ -2208,5 +2275,29 @@ mod track_tests {
     fn settings_has_hook() {
         let v: Value = serde_json::from_str(&track_settings("/a b/tf")).unwrap();
         assert_eq!(v["hooks"]["SessionStart"][0]["hooks"][0]["command"], "'/a b/tf' session track");
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+    use crate::accounts::Account;
+
+    fn a(n: &str) -> Account {
+        Account { name: n.into(), config_dir: format!("/d/{n}"), chrome: false }
+    }
+
+    #[test]
+    fn main_is_the_first_account_unless_moved() {
+        let accs = vec![a("one"), a("two")];
+        assert_eq!(account_of(None, &accs).unwrap().name, "one");
+        assert_eq!(account_of(Some("two"), &accs).unwrap().name, "two");
+        assert_eq!(account_of(Some("gone"), &accs).unwrap().name, "one", "an unknown name falls back to the first");
+    }
+
+    #[test]
+    fn one_or_no_account_leaves_the_env_alone() {
+        assert!(account_of(Some("one"), &[]).is_none());
+        assert!(account_of(None, &[a("one")]).is_none());
     }
 }
