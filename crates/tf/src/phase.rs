@@ -120,6 +120,40 @@ pub struct View {
     pub level: Level,
 }
 
+/// The account name shown in a list row: at most this many chars, then `…`.
+pub const ROW_ACCT_CHARS: usize = 12;
+
+impl View {
+    /// While the lead waits for subagents (workers / reviewers) the line names them and their account:
+    /// `waiting for subagent worker ×2, reviewer running 40s` → `worker ×2, reviewer · acct tok (token) · running 40s`
+    /// (the row: `… · tok (token) · …`, the name cut to `ROW_ACCT_CHARS`). Subagents run inside the
+    /// lead's claude process, so the account is the lead's.
+    pub fn with_agent_account(mut self, name: &str, token: bool) -> View {
+        let kind = if token { " (token)" } else { "" };
+        let cut = if name.chars().count() > ROW_ACCT_CHARS {
+            format!("{}…", name.chars().take(ROW_ACCT_CHARS - 1).collect::<String>())
+        } else {
+            name.to_string()
+        };
+        insert_account(&mut self.short, &format!("{cut}{kind}"));
+        insert_account(&mut self.long, &format!("acct {name}{kind}"));
+        self
+    }
+}
+
+/// The step text of a lead waiting for subagents (written by the run, read by `with_agent_account`).
+pub const SUBAGENT_PREFIX: &str = "waiting for subagent ";
+
+fn insert_account(text: &mut String, acct: &str) {
+    let Some(i) = text.find(SUBAGENT_PREFIX) else { return };
+    let start = i + SUBAGENT_PREFIX.len();
+    let end = [" running ", " · "].iter().filter_map(|m| text[start..].find(m)).min().map_or(text.len(), |n| start + n);
+    let sep = if text[end..].is_empty() || text[end..].starts_with(" ·") { "" } else { " ·" };
+    // older runs wrote the type as is (`tf-worker`)
+    let new = format!("{} · {acct}{sep}", text[start..end].replace("tf-", ""));
+    text.replace_range(i..end, &new);
+}
+
 /// A run process of the task is alive (its state says an active phase and its pid exists).
 pub fn live_run(p: &Option<Phase>) -> bool {
     p.as_ref().is_some_and(|p| matches!(p.phase.as_str(), PREPARING | STARTING | RUNNING | STOPPING) && pid_alive(p.pid))
@@ -271,6 +305,26 @@ mod tests {
         fs::create_dir_all(path(&t, &id).parent().unwrap()).unwrap();
         fs::write(path(&t, &id), "{not json").unwrap();
         assert!(read(&t, &id).is_none());
+    }
+
+    #[test]
+    fn subagent_line_names_the_agent_and_account() {
+        let p = ph(RUNNING, "waiting for subagent tf-reviewer", 100, 140).map(|p| Phase { step_since: 100, ..p });
+        let v = view_of(p, true, false, false, true, 140).unwrap();
+        assert!(v.long.contains("waiting for subagent tf-reviewer"), "{}", v.long);
+        let v = v.with_agent_account("tok", true);
+        assert!(v.long.starts_with("running · reviewer · acct tok (token) · running "), "{}", v.long);
+        assert_eq!(v.short, "running · reviewer · tok (token) · running 40s");
+        let plain = view_of(ph(RUNNING, "Bash ls", 100, 140), true, false, false, true, 140).unwrap().with_agent_account("x", false);
+        assert!(!plain.long.contains("acct"));
+    }
+
+    #[test]
+    fn several_subagents_and_a_long_account_name() {
+        let p = ph(RUNNING, "waiting for subagent worker ×2, reviewer", 100, 140).map(|p| Phase { step_since: 100, ..p });
+        let v = view_of(p, true, false, false, true, 140).unwrap().with_agent_account("a-very-long-account", false);
+        assert!(v.long.starts_with("running · worker ×2, reviewer · acct a-very-long-account · running 40s"), "{}", v.long);
+        assert_eq!(v.short, "running · worker ×2, reviewer · a-very-long… · running 40s");
     }
 
     #[test]

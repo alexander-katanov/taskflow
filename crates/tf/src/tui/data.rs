@@ -24,17 +24,40 @@ pub(super) struct CardIo {
     pub lead_running: bool,
     pub browser_wait: Option<String>,
     pub phase: Option<crate::phase::View>,
+    /// account of the lead (and of its worker / reviewer subagents), only with 2+ accounts configured
+    pub acct: Option<String>,
 }
 
 impl CardIo {
-    pub(super) fn load(t: &Tracker, c: &Card) -> CardIo {
+    pub(super) fn load(t: &Tracker, c: &Card, accs: &[crate::accounts::Account]) -> CardIo {
         let id = c.id();
+        let lead = lead_account(c, accs);
         CardIo {
             spent: crate::usage::dir_usage(&t.project.runs_dir().join(&id)),
             lead_running: run::running_lead(t, &id).is_some(),
             browser_wait: crate::browser::waiting_for(t, c).filter(|_| !crate::phase::run_alive(t, &id)),
-            phase: crate::phase::view(t, c),
+            phase: phase_with_account(crate::phase::view(t, c), &lead),
+            acct: lead.map(|(n, tok)| if tok { format!("{n} (token)") } else { n }),
         }
+    }
+}
+
+/// The account in `lead_account` and whether it is a token account; None unless 2+ accounts are
+/// configured. Workers and reviewers are subagents of the lead, so this is their account too.
+pub(super) fn lead_account(c: &Card, accs: &[crate::accounts::Account]) -> Option<(String, bool)> {
+    if accs.len() < 2 {
+        return None;
+    }
+    let name = c.front.get("lead_account").filter(|n| !n.is_empty())?;
+    let token = accs.iter().any(|a| a.name == name && a.is_token());
+    Some((name, token))
+}
+
+/// The phase, with the running subagents' account in it (see `View::with_agent_account`).
+pub(super) fn phase_with_account(v: Option<crate::phase::View>, lead: &Option<(String, bool)>) -> Option<crate::phase::View> {
+    match (v, lead) {
+        (Some(v), Some((n, tok))) => Some(v.with_agent_account(n, *tok)),
+        (v, _) => v,
     }
 }
 
@@ -66,7 +89,7 @@ impl App {
             View::Log => self.load_log(),
             View::Card => {
                 self.io.card = match (&self.tracker, self.card()) {
-                    (Some(t), Some(c)) => Some((c.id(), CardIo::load(t, c))),
+                    (Some(t), Some(c)) => Some((c.id(), CardIo::load(t, c, &self.accounts.0))),
                     _ => None,
                 }
             }
@@ -121,7 +144,9 @@ impl App {
         for r in &self.rows {
             match r {
                 Row::Task(id) => {
-                    if let Some(v) = t.get(id).ok().and_then(|c| crate::phase::view(t, c)) {
+                    let c = t.get(id).ok();
+                    let lead = c.and_then(|c| lead_account(c, &self.accounts.0));
+                    if let Some(v) = phase_with_account(c.and_then(|c| crate::phase::view(t, c)), &lead) {
                         self.io.task_views.insert(id.clone(), v);
                     }
                 }

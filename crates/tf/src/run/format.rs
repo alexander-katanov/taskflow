@@ -83,7 +83,12 @@ pub(super) struct Formatter {
     pub(super) default_model: String,
     /// Subagent calls of this run, in start order.
     pub(super) subs: Vec<SubCall>,
+    /// The run's account, from its `_tf_account` line (written only with 2+ accounts): actors get `@<name>`.
+    pub(super) acct: Option<String>,
 }
+
+/// Key of the first log line of a run with 2+ accounts: the account the run got.
+pub const ACCOUNT_KEY: &str = "_tf_account";
 
 /// One subagent call (Agent tool_use of the lead) and how it went.
 pub(super) struct SubCall {
@@ -209,14 +214,29 @@ impl Formatter {
 
     pub(super) fn actor(&self, v: &Value) -> String {
         match v.get("parent_tool_use_id").and_then(Value::as_str) {
-            Some(p) => self.agents.get(p).cloned().unwrap_or_else(|| "sub".into()),
-            None => "lead".into(),
+            Some(p) => self.with_acct(self.agents.get(p).map_or("sub", String::as_str)),
+            None => self.with_acct("lead"),
+        }
+    }
+
+    /// `worker(haiku) T-1.2` → `worker(haiku)@tok T-1.2` when the run recorded its account.
+    fn with_acct(&self, who: &str) -> String {
+        match &self.acct {
+            Some(a) => match who.split_once(' ') {
+                Some((kind, rest)) => format!("{kind}@{a} {rest}"),
+                None => format!("{who}@{a}"),
+            },
+            None => who.to_string(),
         }
     }
 
     /// One `(actor, text)` per readable entry.
     pub(super) fn event(&mut self, v: &Value) -> Vec<(String, String)> {
         let mut out = vec![];
+        if let Some(a) = v.get(ACCOUNT_KEY).and_then(Value::as_str).filter(|a| !a.is_empty()) {
+            self.acct = Some(a.to_string());
+            return out;
+        }
         let ty = v.get("type").and_then(Value::as_str).unwrap_or("");
         match ty {
             "system" if v.get("subtype").and_then(Value::as_str) == Some("init") => {
@@ -344,7 +364,7 @@ impl Formatter {
                         }
                         if let Some(who) = self.agents.get(tid) {
                             if v.get("parent_tool_use_id").is_none_or(Value::is_null) {
-                                out.push((who.clone(), "← finished".into()));
+                                out.push((self.with_acct(who), "← finished".into()));
                             }
                         }
                     }
@@ -481,5 +501,37 @@ mod send_message_tests {
         f.event(&ev(r#"{"type":"result","total_cost_usd":0.5}"#));
         f.event(&ev(r#"{"type":"result","total_cost_usd":0.8}"#));
         assert!((f.cost - 0.8).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod account_tests {
+    use super::*;
+
+    #[test]
+    fn actors_carry_the_account_the_run_recorded() {
+        let dir = std::env::temp_dir().join(format!("tf-logacct-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let body = |head: &str| {
+            format!(
+                "{head}{}\n{}\n{}\n{}\n",
+                r#"{"type":"assistant","message":{"content":[{"type":"text","text":"plan"}]}}"#,
+                r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"r1","name":"Agent","input":{"subagent_type":"tf-reviewer","description":"check T-1"}}]}}"#,
+                r#"{"type":"assistant","parent_tool_use_id":"r1","message":{"content":[{"type":"text","text":"looks fine"}]}}"#,
+                r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"r1"}]}}"#,
+            )
+        };
+        let with = dir.join("a-run1.jsonl");
+        fs::write(&with, body(&format!("{{\"_ts\":\"x\",\"{ACCOUNT_KEY}\":\"tok\"}}\n"))).unwrap();
+        let actors: Vec<String> = run_entries(&with).into_iter().map(|e| e.1).collect();
+        assert!(actors.contains(&"lead@tok".to_string()), "{actors:?}");
+        assert!(actors.iter().any(|a| a.starts_with("reviewer@tok")), "{actors:?}");
+        // no account line (0 or 1 account at that run): plain names
+        let without = dir.join("b-run2.jsonl");
+        fs::write(&without, body("")).unwrap();
+        let actors: Vec<String> = run_entries(&without).into_iter().map(|e| e.1).collect();
+        assert!(actors.iter().all(|a| !a.contains('@')), "{actors:?}");
+        assert!(actors.contains(&"lead".to_string()));
     }
 }

@@ -85,10 +85,11 @@ impl Live {
     }
 }
 
-/// The lead's tool calls in flight, for the phase file: "Bash ls -la", "waiting for subagent tf-worker".
+/// The lead's tool calls in flight, for the phase file: "Bash ls -la", "waiting for subagent worker ×2, reviewer".
 #[derive(Default)]
 pub(super) struct Steps {
-    inflight: Vec<(String, String, u64)>,
+    /// tool_use id, label, start, subagent type (worker / reviewer / …) for an Agent call
+    inflight: Vec<(String, String, u64, Option<String>)>,
 }
 
 impl Steps {
@@ -104,19 +105,20 @@ impl Steps {
                         continue;
                     };
                     let input = c.get("input").cloned().unwrap_or(Value::Null);
-                    let label = if matches!(name, "Agent" | "Task") {
-                        let ty = input.get("subagent_type").and_then(Value::as_str).unwrap_or("agent");
-                        format!("waiting for subagent {ty}")
-                    } else {
-                        one_line(&format!("{name} {}", tool_summary(name, &input)), 60)
+                    let sub = matches!(name, "Agent" | "Task").then(|| {
+                        input.get("subagent_type").and_then(Value::as_str).unwrap_or("agent").trim_start_matches("tf-").to_string()
+                    });
+                    let label = match &sub {
+                        Some(ty) => format!("{}{ty}", crate::phase::SUBAGENT_PREFIX),
+                        None => one_line(&format!("{name} {}", tool_summary(name, &input)), 60),
                     };
-                    self.inflight.push((id.to_string(), label, crate::phase::now()));
+                    self.inflight.push((id.to_string(), label, crate::phase::now(), sub));
                 }
             }
             Some("user") => {
                 for c in content.iter().filter(|c| c.get("type").and_then(Value::as_str) == Some("tool_result")) {
                     if let Some(id) = c.get("tool_use_id").and_then(Value::as_str) {
-                        self.inflight.retain(|(i, _, _)| i != id);
+                        self.inflight.retain(|(i, ..)| i != id);
                     }
                 }
             }
@@ -124,11 +126,25 @@ impl Steps {
         }
     }
 
-    /// The step to show: the oldest call still in flight (a worker Agent call outlives the lead's own
-    /// short ones), else "thinking".
+    /// The step to show: every subagent in flight (`waiting for subagent worker ×2, reviewer`, since
+    /// the oldest of them started), else the oldest call still in flight, else "thinking".
     pub(super) fn current(&self) -> (String, u64) {
+        let mut kinds: Vec<(&str, usize)> = vec![];
+        let mut since = None;
+        for (_, _, t, sub) in &self.inflight {
+            let Some(ty) = sub else { continue };
+            since.get_or_insert(*t);
+            match kinds.iter_mut().find(|(k, _)| k == ty) {
+                Some((_, n)) => *n += 1,
+                None => kinds.push((ty, 1)),
+            }
+        }
+        if let Some(since) = since {
+            let list: Vec<String> = kinds.iter().map(|(k, n)| if *n > 1 { format!("{k} ×{n}") } else { k.to_string() }).collect();
+            return (format!("{}{}", crate::phase::SUBAGENT_PREFIX, list.join(", ")), since);
+        }
         match self.inflight.first() {
-            Some((_, l, t)) => (l.clone(), *t),
+            Some((_, l, t, _)) => (l.clone(), *t),
             None => ("thinking".into(), 0),
         }
     }
@@ -252,7 +268,7 @@ mod steps_tests {
         s.event(&ev(
             r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"b","name":"Bash","input":{"command":"ls -la"}}]}}"#,
         ));
-        assert_eq!(s.current().0, "waiting for subagent tf-worker");
+        assert_eq!(s.current().0, "waiting for subagent worker");
         // events of subagents are ignored
         s.event(&ev(r#"{"type":"assistant","parent_tool_use_id":"a","message":{"content":[{"type":"tool_use","id":"c","name":"Read","input":{"file_path":"/x"}}]}}"#));
         assert_eq!(s.inflight.len(), 2);
@@ -260,6 +276,19 @@ mod steps_tests {
         assert_eq!(s.current().0, "Bash ls -la");
         s.event(&ev(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b"}]}}"#));
         assert_eq!(s.current().0, "thinking");
+    }
+
+    #[test]
+    fn several_subagents_in_flight_are_all_named() {
+        let mut s = Steps::default();
+        for (id, ty) in [("a", "tf-worker"), ("b", "tf-reviewer"), ("c", "tf-worker")] {
+            s.event(&ev(&format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"{id}","name":"Agent","input":{{"subagent_type":"{ty}"}}}}]}}}}"#
+            )));
+        }
+        assert_eq!(s.current().0, "waiting for subagent worker ×2, reviewer");
+        s.event(&ev(r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a"}]}}"#));
+        assert_eq!(s.current().0, "waiting for subagent reviewer, worker");
     }
 }
 
@@ -420,6 +449,10 @@ pub(super) fn run_claude(l: Launch) -> Result<Ended> {
     let log_path = dir.join(format!("{stamp}-run{n}.jsonl"));
     let err_path = dir.join(format!("{stamp}-run{n}.stderr"));
     let mut log = fs::File::create(&log_path)?;
+    // the log pane shows each actor with the account of this run (not the card's later value)
+    if let Some(a) = account.as_ref().filter(|_| crate::accounts::load().0.len() > 1) {
+        writeln!(log, "{}", json!({"_ts": now_short(), super::format::ACCOUNT_KEY: a.name}))?;
+    }
 
     let path_env = path_with_tf();
     let mut cmd = claude.command();

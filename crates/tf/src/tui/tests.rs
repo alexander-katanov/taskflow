@@ -1299,11 +1299,60 @@ fn author_line_is_first_and_meta_has_no_author() {
     let card = Card::parse(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
     let t = Tracker::load(Project { name: "x".into(), dir: dir.clone(), path: None, card }).unwrap();
     let text = |l: &Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
-    let lines = card_lines(&t, t.get("T-1").unwrap(), 80, &CardIo::load(&t, t.get("T-1").unwrap()));
+    let lines = card_lines(&t, t.get("T-1").unwrap(), 80, &CardIo::load(&t, t.get("T-1").unwrap(), &[]));
     assert_eq!(text(&lines[0]), "by p/s2 (claude 450f8b00) via T-9");
     assert!(!text(&lines[1]).contains("by p/s2"), "meta line: {}", text(&lines[1]));
-    let old = card_lines(&t, t.get("T-2").unwrap(), 80, &CardIo::load(&t, t.get("T-2").unwrap()));
+    let old = card_lines(&t, t.get("T-2").unwrap(), 80, &CardIo::load(&t, t.get("T-2").unwrap(), &[]));
     assert!(!text(&old[0]).starts_with("by "));
+}
+
+#[test]
+fn header_and_subtasks_show_the_lead_account_with_two_accounts() {
+    let dir = std::env::temp_dir().join(format!("tf-acct-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("tasks")).unwrap();
+    std::fs::write(
+        dir.join("tasks/T-1.md"),
+        "---\nid: T-1\ntitle: \"a\"\nstatus: in_progress\nlead_using: sonnet/medium\nlead_account: tok\n---\n\n## History\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("tasks/T-1.1.md"), "---\nid: T-1.1\ntitle: \"s\"\nstatus: doing\nparent: T-1\n---\n\n## History\n").unwrap();
+    let card = Card::parse(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
+    let t = Tracker::load(Project { name: "x".into(), dir: dir.clone(), path: None, card }).unwrap();
+    let acc = |n: &str, tok: &str| crate::accounts::Account { name: n.into(), config_dir: String::new(), chrome: false, token: tok.into() };
+    let text =
+        |ls: &[Line]| ls.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+    let c = t.get("T-1").unwrap();
+    let two = [acc("main", ""), acc("tok", "keychain:x")];
+    let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, &two)));
+    assert!(out.contains("lead sonnet / medium · acct tok (token)"), "{out}");
+    assert!(out.contains("worker(") && out.contains(" · tok (token)"), "{out}");
+    for accs in [&two[..0], &two[..1]] {
+        let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, accs)));
+        assert!(!out.contains("acct") && !out.contains("(token)"), "{out}");
+    }
+}
+
+#[test]
+fn phase_line_gets_the_subagent_account_only_with_two_accounts() {
+    let card = Card::parse("T-1.md".into(), "---\nid: T-1\ntitle: a\nstatus: in_progress\nlead_account: tok\n---\n").unwrap();
+    let acc = |n: &str, tok: &str| crate::accounts::Account { name: n.into(), config_dir: String::new(), chrome: false, token: tok.into() };
+    let two = [acc("main", ""), acc("tok", "keychain:x")];
+    let v = || {
+        Some(crate::phase::View {
+            icon: "▶",
+            short: "running · waiting for subagent reviewer running 5s".into(),
+            long: "running · waiting for subagent reviewer running 5s · run 9s".into(),
+            level: crate::phase::Level::Normal,
+        })
+    };
+    let got = super::data::phase_with_account(v(), &super::data::lead_account(&card, &two)).unwrap();
+    assert_eq!(got.short, "running · reviewer · tok (token) · running 5s");
+    assert_eq!(got.long, "running · reviewer · acct tok (token) · running 5s · run 9s");
+    for accs in [&two[..0], &two[..1]] {
+        let same = super::data::phase_with_account(v(), &super::data::lead_account(&card, accs)).unwrap();
+        assert_eq!(same.short, v().unwrap().short);
+    }
 }
 
 #[test]

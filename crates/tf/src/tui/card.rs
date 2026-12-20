@@ -4,7 +4,8 @@
 use super::*;
 
 pub(super) fn author_color(who: &str) -> Color {
-    let w = who.trim();
+    // `reviewer@tok`: the account does not change the colour
+    let w = who.trim().split('@').next().unwrap_or("");
     let w = if w.starts_with("main(") { "main" } else { w };
     if w == "you" {
         Color::Green
@@ -212,6 +213,9 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Ve
     } else if let Some(m) = c.front.get("lead_model") {
         add(format!("lead {m}"));
     }
+    if let Some(a) = &io.acct {
+        add(format!("acct {a}"));
+    }
     let eff_browser = c.front.get("browser").filter(|b| !b.is_empty()).or_else(|| t.project.card.front.get("browser"));
     if (c.front.get("lead_browser").as_deref() == Some("chrome") && io.lead_running) || eff_browser.as_deref() == Some("chrome") {
         add("🌐 chrome".into());
@@ -288,6 +292,9 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Ve
                 Span::styled(att, Style::new().fg(Color::Yellow)),
                 Span::styled(format!("  worker({model_}, {})", crate::worker_effort_label(t)), Style::new().fg(Color::Yellow)),
             ];
+            if let Some(a) = &io.acct {
+                spans.push(Span::styled(format!(" · {a}"), Style::new().fg(Color::DarkGray)));
+            }
             let b = blockers_str(t, s);
             if !b.is_empty() {
                 spans.push(Span::styled(format!("  {}", b.trim()), Style::new().fg(Color::Red)));
