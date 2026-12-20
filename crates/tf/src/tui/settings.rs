@@ -1,3 +1,6 @@
+// No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
+#![deny(clippy::disallowed_methods)]
+
 use super::*;
 
 pub(super) const MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
@@ -75,7 +78,7 @@ impl App {
             }
             self.refresh();
         } else {
-            self.input = Some(Input::new(
+            self.show_input(Input::new(
                 InputKind::Confirm(String::new(), Action::Dispatcher),
                 "Turn the dispatcher on? Leads start by themselves for ToDo tasks in every project (y / esc)".into(),
             ));
@@ -96,7 +99,7 @@ impl App {
     }
 
     pub(super) fn settings_key(&mut self, k: KeyEvent) {
-        let Some(row) = self.settings else { return };
+        let Some(row) = self.settings() else { return };
         // tabs: General · Auto model · Tools
         match k.code {
             KeyCode::Tab => return self.settings_tab_go((self.settings_tab + 1) % TABS.len()),
@@ -115,9 +118,9 @@ impl App {
         }
         let n = SETTINGS.len();
         match k.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('e') => self.settings = None,
-            KeyCode::Up | KeyCode::Char('k') => self.settings = Some((row + n - 1) % n),
-            KeyCode::Down | KeyCode::Char('j') => self.settings = Some((row + 1) % n),
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('e') => self.close_overlay(OverlayKind::Settings),
+            KeyCode::Up | KeyCode::Char('k') => self.set_settings((row + n - 1) % n),
+            KeyCode::Down | KeyCode::Char('j') => self.set_settings((row + 1) % n),
             KeyCode::Left | KeyCode::Char('h') => self.change_setting(row, -1),
             KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => self.change_setting(row, 1),
             _ => {}
@@ -157,7 +160,12 @@ impl App {
                 strat = crate::accounts::Strategy::parse(STRATEGIES[(i + d).rem_euclid(STRATEGIES.len() as i32) as usize]);
                 self.save_accounts(accs, strat);
             }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Char('c') if r >= 1 && r <= accs.len() => {
+            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Char('c')
+                if r >= 1 && r <= accs.len() =>
+            {
+                if accs[r - 1].is_token() {
+                    return self.flash("a token account has no Claude in Chrome", true);
+                }
                 accs[r - 1].chrome = !accs[r - 1].chrome;
                 self.save_accounts(accs, strat);
             }
@@ -171,7 +179,7 @@ impl App {
                 let cur = accs.get(idx).map(|a| a.name.clone()).unwrap_or_default();
                 let mut inp = Input::new(InputKind::AcctText(idx, AcctField::Name), "Account name".into());
                 inp.set(cur);
-                self.input = Some(inp);
+                self.show_input(inp);
             }
             _ => {}
         }
@@ -197,9 +205,12 @@ impl App {
                 let idx = idx.min(accs.len() - 1);
                 let dir = accs[idx].config_dir.clone();
                 self.save_accounts(accs, strat);
-                let mut inp = Input::new(InputKind::AcctText(idx, AcctField::Dir), format!("Config dir of {text} (empty or ~/.claude = the default one)"));
+                let mut inp = Input::new(
+                    InputKind::AcctText(idx, AcctField::Dir),
+                    format!("Config dir of {text} (empty or ~/.claude = the default one)"),
+                );
                 inp.set(dir);
-                self.input = Some(inp);
+                self.show_input(inp);
             }
             AcctField::Dir => {
                 if let Some(a) = accs.get_mut(idx) {
@@ -216,7 +227,10 @@ impl App {
         let (accs, strat) = &self.accounts;
         let r = self.acct_sel.min(accs.len() + 1);
         let mut lines = vec![
-            Line::styled(" Global (config.yml): tf spreads runs over these Claude accounts. `tf help accounts` says how to set one up.", dim),
+            Line::styled(
+                " Global (config.yml): tf spreads runs over these Claude accounts. `tf help accounts` says how to set one up.",
+                dim,
+            ),
             Line::raw(""),
         ];
         let v = if r == 0 { format!("‹ {} ›", strat.name()) } else { format!("  {}  ", strat.name()) };
@@ -226,8 +240,15 @@ impl App {
             Span::styled("  first: the first until limited · others: keep the first for main · even: round robin", dim),
         ]));
         for (i, a) in accs.iter().enumerate() {
-            let dir = if a.config_dir.is_empty() { "(default)" } else { a.config_dir.as_str() };
-            let line = format!(" {:<17}{:<16}{:<28}chrome: {}", "account", a.name, dir, if a.chrome { "yes" } else { "no" });
+            let dir = if a.is_token() {
+                a.token.as_str()
+            } else if a.config_dir.is_empty() {
+                "(default)"
+            } else {
+                a.config_dir.as_str()
+            };
+            let line =
+                format!(" {:<17}{:<16}{:<11}{:<30}chrome: {}", "account", a.name, a.kind(), dir, if a.can_chrome() { "yes" } else { "no" });
             lines.push(if r == i + 1 { Line::styled(line, Style::new().reversed()) } else { Line::raw(line) });
         }
         let add = " + add an account (n)";
@@ -314,7 +335,7 @@ impl App {
     }
 
     pub(super) fn draw_settings(&self, f: &mut Frame, area: Rect) {
-        let (Some(row), Some(sp)) = (self.settings, self.spaces.get(self.cur)) else { return };
+        let (Some(row), Some(sp)) = (self.settings(), self.spaces.get(self.cur)) else { return };
         let p = &sp.project;
         let w = area.width.saturating_sub(8).min(84);
         let h = (SETTINGS.len() as u16 + 12).min(area.height);
@@ -396,9 +417,10 @@ impl App {
         if run::in_place(p) {
             // nothing to check
         } else {
-            let (txt, style) = match run::copy_check(p) {
-                Ok(s) => (s, Style::new().fg(Color::Green)),
-                Err(e) => (format!("{e:#}"), Style::new().fg(Color::Red)),
+            let (txt, style) = match self.io.copy_check.as_ref().filter(|c| c.0 == p.name).map(|c| &c.1) {
+                Some(Ok(s)) => (s.clone(), Style::new().fg(Color::Green)),
+                Some(Err(e)) => (e.clone(), Style::new().fg(Color::Red)),
+                None => ("checking…".to_string(), Style::new().dim()),
             };
             lines.push(Line::from(vec![Span::raw(format!(" {:<19}", "copy check")), Span::styled(txt, style)]));
         }
@@ -431,7 +453,11 @@ impl App {
             Line::raw(""),
         ];
         if !on {
-            lines.push(Line::from(vec![Span::raw(" lead_model_auto is "), Span::styled("off", Style::new().bold()), Span::raw(": turn it on in General, or press space / enter here")]));
+            lines.push(Line::from(vec![
+                Span::raw(" lead_model_auto is "),
+                Span::styled("off", Style::new().bold()),
+                Span::raw(": turn it on in General, or press space / enter here"),
+            ]));
             return lines;
         }
         lines.push(Line::styled(format!(" {:<12}{:<14}{:<14}", "risk", "lead model", "lead effort"), Style::new().bold()));
@@ -441,11 +467,21 @@ impl App {
                 let (key, _) = auto_cell(r, c);
                 let raw = p.card.front.get(&key).unwrap_or_default();
                 let def = crate::auto::cell_default(&key);
-                let v = if raw.is_empty() { def.map(String::from).unwrap_or_else(|| if c == 1 { "default".into() } else { String::new() }) } else { raw };
+                let v = if raw.is_empty() {
+                    def.map(String::from).unwrap_or_else(|| if c == 1 { "default".into() } else { String::new() })
+                } else {
+                    raw
+                };
                 let changed = def.is_some_and(|d| d != v);
                 let sel = self.auto_sel == (r, c);
                 let txt = if sel { format!("‹ {v} ›") } else { format!("  {v}  ") };
-                let mut st = if changed { Style::new().bold() } else if r == 0 { Style::new() } else { dim };
+                let mut st = if changed {
+                    Style::new().bold()
+                } else if r == 0 {
+                    Style::new()
+                } else {
+                    dim
+                };
                 if sel {
                     st = st.reversed();
                 }
@@ -457,7 +493,10 @@ impl App {
             lines.push(Line::from(spans));
         }
         lines.push(Line::raw(""));
-        lines.push(Line::styled(" ↑↓ row · ←→ column · space / enter cycles (saved at once) · esc back · dim = default, bold = changed", dim));
+        lines.push(Line::styled(
+            " ↑↓ row · ←→ column · space / enter cycles (saved at once) · esc back · dim = default, bold = changed",
+            dim,
+        ));
         lines
     }
 }

@@ -26,9 +26,11 @@ pub fn expand_tilde(p: &str) -> PathBuf {
     }
 }
 
+#[allow(clippy::disallowed_methods)] // the clock reader; rules get `now` as a parameter
 pub fn now_short() -> String {
     chrono::Local::now().format("%m-%d %H:%M").to_string()
 }
+#[allow(clippy::disallowed_methods)] // the clock reader; rules get `now` as a parameter
 pub fn now_full() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M").to_string()
 }
@@ -37,11 +39,7 @@ pub fn now_full() -> String {
 pub fn write_atomic(path: &Path, text: &str) -> Result<()> {
     let dir = path.parent().ok_or_else(|| anyhow!("no parent directory"))?;
     fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!(
-        ".{}.tmp{}",
-        path.file_name().unwrap().to_string_lossy(),
-        std::process::id()
-    ));
+    let tmp = dir.join(format!(".{}.tmp{}", path.file_name().unwrap().to_string_lossy(), std::process::id()));
     fs::write(&tmp, text)?;
     fs::rename(&tmp, path)?;
     Ok(())
@@ -109,10 +107,7 @@ pub fn find_project(name: Option<&str>) -> Result<Project> {
     }
     let want = name.map(String::from).or_else(|| std::env::var("TF_PROJECT").ok());
     if let Some(w) = want {
-        return all
-            .into_iter()
-            .find(|p| p.name == w)
-            .ok_or_else(|| anyhow!("no project {w}"));
+        return all.into_iter().find(|p| p.name == w).ok_or_else(|| anyhow!("no project {w}"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         let cwd = cwd.canonicalize().unwrap_or(cwd);
@@ -210,7 +205,11 @@ impl Tracker {
                 Ok(_) => break,
                 Err(_) => {
                     tries += 1;
-                    let stale = fs::metadata(&lock).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).is_some_and(|e| e.as_secs() > 10);
+                    let stale = fs::metadata(&lock)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|m| m.elapsed().ok())
+                        .is_some_and(|e| e.as_secs() > 10);
                     if stale || tries > 100 {
                         let _ = fs::remove_file(&lock);
                     } else {
@@ -272,9 +271,7 @@ impl Tracker {
 
     /// ToDo tasks whose blockers are all Done: ready to hand to a lead.
     pub fn ready(&self) -> Vec<&Card> {
-        self.tasks()
-            .filter(|c| c.status() == "todo" && self.open_blockers(c).is_empty())
-            .collect()
+        self.tasks().filter(|c| c.status() == "todo" && self.open_blockers(c).is_empty()).collect()
     }
 
     fn next_id(&self, parent: Option<&str>) -> String {
@@ -285,12 +282,7 @@ impl Tracker {
             }
             Some(p) => {
                 let depth = p.matches('.').count() + 1;
-                let m = self
-                    .children(p)
-                    .iter()
-                    .filter_map(|c| id_key(&c.id()).get(depth).copied())
-                    .max()
-                    .unwrap_or(0);
+                let m = self.children(p).iter().filter_map(|c| id_key(&c.id()).get(depth).copied()).max().unwrap_or(0);
                 format!("{p}.{}", m + 1)
             }
         }
@@ -339,8 +331,8 @@ pub fn normalize_id(id: &str) -> String {
     let id = id.trim();
     if id.starts_with("T-") {
         id.to_string()
-    } else if id.starts_with("t-") {
-        format!("T-{}", &id[2..])
+    } else if let Some(rest) = id.strip_prefix("t-") {
+        format!("T-{rest}")
     } else {
         format!("T-{id}")
     }
@@ -376,11 +368,7 @@ fn render_new(id: &str, r: &NewTask, project: &Project) -> String {
     }
     fm.set_list("blocked_by", &r.blocked_by.iter().map(|b| normalize_id(b)).collect::<Vec<_>>());
     if is_sub {
-        let m = r
-            .model
-            .clone()
-            .or_else(|| project.card.front.get("worker_model"))
-            .unwrap_or_else(|| "sonnet".into());
+        let m = r.model.clone().or_else(|| project.card.front.get("worker_model")).unwrap_or_else(|| "sonnet".into());
         fm.set_raw("model", &m);
         fm.set_raw("attempts", "0");
     } else {
@@ -391,11 +379,7 @@ fn render_new(id: &str, r: &NewTask, project: &Project) -> String {
         if !r.repos.is_empty() {
             fm.set_list("repos", &r.repos);
         }
-        let m = r
-            .model
-            .clone()
-            .or_else(|| project.card.front.get("lead_model"))
-            .unwrap_or_else(|| "opus".into());
+        let m = r.model.clone().or_else(|| project.card.front.get("lead_model")).unwrap_or_else(|| "opus".into());
         fm.set_raw("lead_model", &m);
         if r.model.is_some() {
             fm.set_raw("lead_model_pinned", "yes"); // explicit: auto model selection leaves it alone
@@ -410,9 +394,7 @@ fn render_new(id: &str, r: &NewTask, project: &Project) -> String {
     let desc = desc.as_str();
     let hist = format!("- {} {}: created", now_short(), r.author);
     let body = if is_sub {
-        format!(
-            "\n## Task\n{desc}\n\n## Acceptance\n\n## Result\n\n## Review\n\n## History\n{hist}\n"
-        )
+        format!("\n## Task\n{desc}\n\n## Acceptance\n\n## Result\n\n## Review\n\n## History\n{hist}\n")
     } else {
         format!(
             "\n## Description\n{desc}\n\n## Acceptance\n\n## Plan\n\n## Questions\n\n## Decisions\n\n## History\n{hist}\n\n## Summary\n"

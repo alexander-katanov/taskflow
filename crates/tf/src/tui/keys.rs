@@ -2,29 +2,23 @@ use super::*;
 
 impl App {
     pub(super) fn on_key(&mut self, k: KeyEvent) {
-        if self.help.is_some() {
-            self.help_key(k);
-            return;
-        }
-        if self.update_info {
-            match k.code {
-                KeyCode::Char('x') => {
-                    if let Some(r) = crate::update::available() {
-                        crate::update::dismiss(&r.version);
-                        self.flash(format!("won't show {} again", r.version), false);
-                    }
-                    self.update = crate::update::to_show();
-                    self.update_info = false;
-                }
-                KeyCode::Esc | KeyCode::Char('U') | KeyCode::Char('q') => self.update_info = false,
-                _ => {}
-            }
-            return;
+        self.on_key_inner(k);
+        self.load_view();
+    }
+
+    fn on_key_inner(&mut self, k: KeyEvent) {
+        // the top overlay takes the keys; with none open they go to the view
+        let top = self.top_kind();
+        match top {
+            Some(OverlayKind::Help) => return self.help_key(k),
+            Some(OverlayKind::UpdateInfo) => return self.update_info_key(k),
+            _ => {}
         }
         // an overlay opened over the session (a click on [+], ✎, ✕, a form, settings, tools) takes
-        // the keys, not claude; after it closes the session has them again
-        let overlay = self.input.is_some() || self.picker.is_some() || self.form.is_some() || self.settings.is_some() || self.tools.is_some() || self.disp_pick.is_some();
-        if self.view == View::Session && !overlay {
+        // the keys, not claude; after it closes the session has them again. The search input only
+        // lives in the dispatcher pane: it does not cover the session.
+        let covered = !matches!(top, None | Some(OverlayKind::DispSearch));
+        if self.view == View::Session && !covered {
             self.session_key(k);
             return;
         }
@@ -37,56 +31,30 @@ impl App {
             self.copy_pending = self.card_sel.is_some();
             return;
         }
-        if self.disp_search_open && self.view == View::Dispatcher {
-            self.disp_search_key(k);
-            return;
-        }
         // the same key shows and hides the main session
-        if is_toggle_key(&k) && self.picker.is_none() && self.input.is_none() && self.form.is_none() {
+        if is_toggle_key(&k) && !matches!(top, Some(OverlayKind::Picker | OverlayKind::Input | OverlayKind::Form)) {
             self.open_session();
             return;
         }
-        if self.disp_pick.is_some() {
-            self.disp_pick_key(k);
-            return;
-        }
-        if self.form.is_some() {
-            self.form_key(k);
-            return;
-        }
-        if self.tools.is_some() {
+        match top {
+            Some(OverlayKind::DispSearch) if self.view == View::Dispatcher => return self.disp_search_key(k),
+            Some(OverlayKind::DispPick) => return self.disp_pick_key(k),
+            Some(OverlayKind::Form) => return self.form_key(k),
             // the tools screen is on top of settings; its confirm (u) is on top of it
-            if self.input.is_some() {
-                self.on_input_key(k);
-            } else {
-                self.tools_key(k);
-            }
-            return;
-        }
-        if self.settings.is_some() {
-            if self.input.is_some() {
-                // an account text asked from the Accounts tab
-                self.on_input_key(k);
-                return;
-            }
-            self.settings_key(k);
-            return;
-        }
-        if self.picker.is_some() {
-            self.picker_key(k);
-            return;
-        }
-        if self.input.is_some() {
-            self.on_input_key(k);
-            return;
+            Some(OverlayKind::Tools) => return self.tools_key(k),
+            Some(OverlayKind::Settings) => return self.settings_key(k),
+            Some(OverlayKind::Picker) => return self.picker_key(k),
+            // also an account text asked from the Accounts tab of settings
+            Some(OverlayKind::Input) => return self.on_input_key(k),
+            _ => {}
         }
         // with a session row selected the task keys have nothing to act on
         let sel = if self.sel_sess.is_some() { None } else { self.sel.clone() };
         let status = self.card().map(|c| c.status()).unwrap_or_default();
         match k.code {
             KeyCode::Char('q') => self.quit = true,
-            KeyCode::Char('?') => self.help = Some(0),
-            KeyCode::Char('U') if self.update.is_some() => self.update_info = true,
+            KeyCode::Char('?') => self.push_overlay(Overlay::Help(0)),
+            KeyCode::Char('U') if self.update.is_some() => self.push_overlay(Overlay::UpdateInfo),
             KeyCode::Up | KeyCode::Char('k') => self.move_sel(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Home => self.move_sel(-10_000),
@@ -108,7 +76,7 @@ impl App {
             }
             KeyCode::PageDown | KeyCode::Char('J') | KeyCode::Char(' ') => self.scroll_by(self.pane_height as i32 / 2),
             KeyCode::PageUp | KeyCode::Char('K') => self.scroll_by(-(self.pane_height as i32 / 2)),
-            KeyCode::Char('/') if self.view == View::Dispatcher => self.disp_search_open = true,
+            KeyCode::Char('/') if self.view == View::Dispatcher => self.push_overlay(Overlay::DispSearch),
             KeyCode::Esc if self.view == View::Dispatcher && !self.disp_search.is_empty() => {
                 self.disp_search.clear();
                 self.scroll = 0;
@@ -141,7 +109,10 @@ impl App {
             KeyCode::Char('c') => self.open_session(),
             KeyCode::Char('D') => self.toggle_dispatcher(),
             KeyCode::Char('e') if self.spaces.is_empty() => self.no_project(),
-            KeyCode::Char('e') => { self.settings = Some(0); self.settings_tab = 0; }
+            KeyCode::Char('e') => {
+                self.set_settings(0);
+                self.settings_tab = 0;
+            }
             _ => {}
         }
         let Some(id) = sel else { return };
@@ -166,9 +137,9 @@ impl App {
                 t.save(&id)?;
                 Ok(format!("{id}: delivery will be retried by the dispatcher"))
             }),
-            KeyCode::Char('p') if status == "impediment" => self.act(|t| {
-                ops::change_status(t, &id, "in_progress", WHO, Some("resumed"), false).map(|i| format!("{i} → In Progress"))
-            }),
+            KeyCode::Char('p') if status == "impediment" => {
+                self.act(|t| ops::change_status(t, &id, "in_progress", WHO, Some("resumed"), false).map(|i| format!("{i} → In Progress")))
+            }
             KeyCode::Char('o') if self.author_rect.is_some() => self.open_author(),
             KeyCode::Char('a') => {
                 let q = self.card().map(last_question).unwrap_or_default();
@@ -191,12 +162,12 @@ impl App {
                 self.open_input(InputKind::Reject(id.clone()), format!("{id}: send back to ToDo — what to fix"))
             }
             KeyCode::Char('C') if status == "in_progress" => {
-                self.flash(&format!("{id}: a lead is running: pause it first (z), then close with C"), true)
+                self.flash(format!("{id}: a lead is running: pause it first (z), then close with C"), true)
             }
             KeyCode::Char('C') if matches!(status.as_str(), "backlog" | "todo" | "needs_input" | "impediment" | "review") => {
-                let c = self.tracker.as_ref().and_then(|t| {
+                let c = self.tracker.as_ref().map(|t| {
                     let subs = t.subtree(&id).iter().filter(|s| !matches!(s.status().as_str(), "done" | "failed" | "cancelled")).count();
-                    Some((subs, ops::dependents_of(t, &id)))
+                    (subs, ops::dependents_of(t, &id))
                 });
                 let (subs, deps) = c.unwrap_or_default();
                 let mut p = format!("Close {id} as Cancelled — reason (optional, enter = close, esc = no)");
@@ -212,10 +183,9 @@ impl App {
                 InputKind::Confirm(id.clone(), Action::Reopen),
                 format!("Reopen {id}: r = Review / t = ToDo / b = Backlog / esc"),
             ),
-            KeyCode::Char('u') if status == "cancelled" => self.open_input(
-                InputKind::Confirm(id.clone(), Action::Reopen),
-                format!("Reopen {id}: t = ToDo / b = Backlog / esc"),
-            ),
+            KeyCode::Char('u') if status == "cancelled" => {
+                self.open_input(InputKind::Confirm(id.clone(), Action::Reopen), format!("Reopen {id}: t = ToDo / b = Backlog / esc"))
+            }
             // the editor belongs to the open card: not from the log or a session view
             KeyCode::Char('E') if self.view == View::Card => self.open_editor(&id),
             KeyCode::Char('s') => {
@@ -225,12 +195,28 @@ impl App {
         }
     }
 
+    /// Keys of the `U` page: x hides this version, esc / U / q close.
+    pub(super) fn update_info_key(&mut self, k: KeyEvent) {
+        match k.code {
+            KeyCode::Char('x') => {
+                if let Some(r) = crate::update::available() {
+                    crate::update::dismiss(&r.version);
+                    self.flash(format!("won't show {} again", r.version), false);
+                }
+                self.update = crate::update::to_show();
+                self.close_overlay(OverlayKind::UpdateInfo);
+            }
+            KeyCode::Esc | KeyCode::Char('U') | KeyCode::Char('q') => self.close_overlay(OverlayKind::UpdateInfo),
+            _ => {}
+        }
+    }
+
     /// Keys of the `?` page: scroll, esc / ? / q close.
     pub(super) fn help_key(&mut self, k: KeyEvent) {
-        let Some(top) = self.help else { return };
+        let Some(top) = self.help() else { return };
         let max = self.help_max.get();
         let page = (self.pane_height.max(4) / 2).max(1);
-        self.help = match k.code {
+        let next = match k.code {
             KeyCode::Esc | KeyCode::Char('?') | KeyCode::Char('q') => None,
             KeyCode::Down | KeyCode::Char('j') => Some((top + 1).min(max)),
             KeyCode::Up | KeyCode::Char('k') => Some(top.saturating_sub(1)),
@@ -240,6 +226,10 @@ impl App {
             KeyCode::End => Some(max),
             _ => Some(top),
         };
+        match next {
+            Some(t) => self.set_help(t),
+            None => self.close_overlay(OverlayKind::Help),
+        }
     }
 
     pub(super) fn scroll_by(&mut self, d: i32) {
@@ -252,12 +242,12 @@ impl App {
     }
 
     pub(super) fn picker_key(&mut self, k: KeyEvent) {
-        let Some(p) = self.picker.as_mut() else { return };
+        let Some(p) = self.picker_mut() else { return };
         match p.key(k) {
             PickerResult::Stay => {}
-            PickerResult::Cancel => self.picker = None,
+            PickerResult::Cancel => self.close_overlay(OverlayKind::Picker),
             PickerResult::Chosen(dir) => {
-                self.picker = None;
+                self.close_overlay(OverlayKind::Picker);
                 let name: String = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())
@@ -266,7 +256,7 @@ impl App {
                     .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
                     .collect();
                 self.open_input(InputKind::ProjectName(dir.clone()), format!("Project in {} — name", dir.display()));
-                if let Some(inp) = self.input.as_mut() {
+                if let Some(inp) = self.input_mut() {
                     inp.set(name);
                 }
             }

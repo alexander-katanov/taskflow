@@ -368,7 +368,15 @@ impl LogFilter {
 /// The filters the list offers: the fixed ones, then the current project, the other projects in
 /// `ev` (sorted), and last the events without a project (when there are some).
 pub fn filter_choices(ev: &[Event], current: &str) -> Vec<LogFilter> {
-    let mut v = vec![LogFilter::All, LogFilter::Important, LogFilter::Errors, LogFilter::Leads, LogFilter::Github, LogFilter::System, LogFilter::Task];
+    let mut v = vec![
+        LogFilter::All,
+        LogFilter::Important,
+        LogFilter::Errors,
+        LogFilter::Leads,
+        LogFilter::Github,
+        LogFilter::System,
+        LogFilter::Task,
+    ];
     if !current.is_empty() {
         v.push(LogFilter::Project(current.into()));
     }
@@ -425,7 +433,14 @@ mod tests {
 
     #[test]
     fn event_round_trips_with_optional_fields() {
-        let e = Event { ts: 5, kind: "gh".into(), project: Some("p".into()), task: Some("T-1".into()), pr: Some(99), text: "PR #99 changes requested".into() };
+        let e = Event {
+            ts: 5,
+            kind: "gh".into(),
+            project: Some("p".into()),
+            task: Some("T-1".into()),
+            pr: Some(99),
+            text: "PR #99 changes requested".into(),
+        };
         assert_eq!(Event::from_json(&e.to_json()), Some(e));
         let bare = Event { ts: 6, kind: "system".into(), text: "started".into(), ..Default::default() };
         let j = bare.to_json();
@@ -435,7 +450,14 @@ mod tests {
 
     #[test]
     fn search_matches_text_task_project_and_pr_ignoring_case() {
-        let e = Event { ts: 1, kind: "gh".into(), project: Some("Atlas".into()), task: Some("T-12".into()), pr: Some(345), text: "Changes Requested".into() };
+        let e = Event {
+            ts: 1,
+            kind: "gh".into(),
+            project: Some("Atlas".into()),
+            task: Some("T-12".into()),
+            pr: Some(345),
+            text: "Changes Requested".into(),
+        };
         for q in ["", "changes req", "CHANGES", "t-12", "atlas", "ATL", "345", "45"] {
             assert!(matches(&e, q), "{q}");
         }
@@ -521,7 +543,7 @@ mod tests {
         let b = ev("system", None, "dispatcher started");
         let c = ev("lead", Some("a-very-long-project-name"), "x");
         assert_eq!(project_col_width(&[a.clone(), b.clone(), c.clone()]), 12);
-        assert_eq!(project_col_width(&[b.clone()]), 0);
+        assert_eq!(project_col_width(std::slice::from_ref(&b)), 0);
         assert!(event_line(&a, 7).ends_with("  atlas    started lead for T-105"));
         assert!(event_line(&b, 7).ends_with(&format!("  {}  dispatcher started", " ".repeat(7))));
         assert!(event_line(&c, 12).ends_with("  a-very-long-  x"));
@@ -546,7 +568,8 @@ mod tests {
     #[test]
     fn each_filter_keeps_its_events() {
         let list = mixed();
-        let texts = |f: LogFilter, task: Option<&str>| filter_events(list.clone(), &f, task).into_iter().map(|e| e.text).collect::<Vec<_>>();
+        let texts =
+            |f: LogFilter, task: Option<&str>| filter_events(list.clone(), &f, task).into_iter().map(|e| e.text).collect::<Vec<_>>();
         assert_eq!(texts(LogFilter::All, None).len(), 8);
         assert_eq!(texts(LogFilter::Important, None), ["started", "lead a", "lead b", "delivered", "boom", "limit"]);
         assert_eq!(texts(LogFilter::Errors, None), ["boom", "limit"]);
@@ -565,7 +588,18 @@ mod tests {
     #[test]
     fn choices_list_the_current_project_first() {
         let c = filter_choices(&mixed(), "b");
-        assert_eq!(&c[..7], [LogFilter::All, LogFilter::Important, LogFilter::Errors, LogFilter::Leads, LogFilter::Github, LogFilter::System, LogFilter::Task]);
+        assert_eq!(
+            &c[..7],
+            [
+                LogFilter::All,
+                LogFilter::Important,
+                LogFilter::Errors,
+                LogFilter::Leads,
+                LogFilter::Github,
+                LogFilter::System,
+                LogFilter::Task
+            ]
+        );
         assert_eq!(&c[7..], [LogFilter::Project("b".into()), LogFilter::Project("a".into()), LogFilter::Project(String::new())]);
         // no events without a project: no such entry; current project not in the log still listed
         let only = vec![ev("lead", Some("a"), "x")];
@@ -576,7 +610,10 @@ mod tests {
     fn saved_names_load_back() {
         let projects = vec!["a".to_string()];
         for f in filter_choices(&mixed(), "a") {
-            assert_eq!(LogFilter::from_name(&f.name(), &projects), if matches!(&f, LogFilter::Project(p) if p == "b") { LogFilter::All } else { f });
+            assert_eq!(
+                LogFilter::from_name(&f.name(), &projects),
+                if matches!(&f, LogFilter::Project(p) if p == "b") { LogFilter::All } else { f }
+            );
         }
         assert_eq!(LogFilter::from_name(" errors\n", &projects), LogFilter::Errors);
         assert_eq!(LogFilter::from_name("project:gone", &projects), LogFilter::All);

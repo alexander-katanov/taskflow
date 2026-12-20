@@ -1,6 +1,7 @@
 //! `tf restart`: after a new tf is installed, restart the long-lived parts (dispatcher, session
 //! server) so they run it. Running leads are not touched: they finish on their old binary.
 
+use crate::adapters::{Procs, RealProcs};
 use crate::daemon;
 use crate::session::{self, LiveSession, ServerInfo};
 use anyhow::{bail, Result};
@@ -40,11 +41,7 @@ pub fn plan_server(info: Option<&ServerInfo>, live: &[LiveSession], force: bool,
     if !info.outdated() {
         return ServerPlan::UpToDate;
     }
-    let busy: Vec<String> = live
-        .iter()
-        .filter(|s| busy(s))
-        .map(|s| format!("{}/{}", s.project, s.name))
-        .collect();
+    let busy: Vec<String> = live.iter().filter(|s| busy(s)).map(|s| format!("{}/{}", s.project, s.name)).collect();
     if busy.is_empty() || force {
         ServerPlan::Shutdown
     } else {
@@ -75,7 +72,10 @@ impl Dispatcher for Real {
         daemon::daemon_build()
     }
     fn kickstart(&self) -> Result<()> {
-        let st = std::process::Command::new("launchctl").args(["kickstart", "-k", &format!("gui/{}/{}", daemon::uid()?, daemon::LABEL)]).status()?;
+        let gui = format!("gui/{}/{}", daemon::uid()?, daemon::LABEL);
+        let st = RealProcs.status_with("launchctl".as_ref(), &mut |c| {
+            c.args(["kickstart", "-k", &gui]);
+        })?;
         if !st.success() {
             bail!("launchctl kickstart failed ({st})");
         }
@@ -140,9 +140,10 @@ pub fn installed_build() -> String {
             return b.clone();
         }
     }
-    let build = std::process::Command::new(&exe)
-        .arg("-V")
-        .output()
+    let build = RealProcs
+        .output_with(exe.as_os_str(), &mut |c| {
+            c.arg("-V");
+        })
         .ok()
         .filter(|o| o.status.success())
         .and_then(|o| parse_version_output(&String::from_utf8_lossy(&o.stdout)))
@@ -156,22 +157,6 @@ fn parse_version_output(out: &str) -> Option<String> {
     let v = out.trim().strip_prefix("tf ")?;
     let v = if v.ends_with(" available)") { v.rsplit_once(" (").map_or(v, |(a, _)| a) } else { v };
     (!v.is_empty()).then(|| v.to_string())
-}
-
-/// What is old, given the build of this process, of the installed binary and of the running parts
-/// (None: not running).
-#[derive(Debug, PartialEq, Default)]
-pub struct Staleness {
-    /// this TUI runs another build than the installed one
-    pub tui_old: bool,
-    pub dispatcher_old: bool,
-    pub server_old: bool,
-}
-
-/// A part is old only if its build differs from the installed one (a record-less part counts as old).
-pub fn staleness(tui: &str, installed: &str, dispatcher: Option<Option<&str>>, server: Option<Option<&str>>) -> Staleness {
-    let old = |p: Option<Option<&str>>| p.is_some_and(|b| b != Some(installed));
-    Staleness { tui_old: tui != installed, dispatcher_old: old(dispatcher), server_old: old(server) }
 }
 
 /// Which long-lived parts run an older build than the installed tf (for the TUI banner).
@@ -232,7 +217,9 @@ fn restart_server(dry: bool, force: bool) -> Result<String> {
     Ok(match plan_server(info.as_ref(), &live, force, &|s| s.is_busy()) {
         ServerPlan::NotRunning => "session server: not running (starts on the next session open)".into(),
         ServerPlan::UpToDate => format!("session server: already on this build ({NOW})"),
-        ServerPlan::SkipBusy(b) => format!("session server: skipped, busy mid-turn: {} (wait for the turn to end, or use --force)", b.join(", ")),
+        ServerPlan::SkipBusy(b) => {
+            format!("session server: skipped, busy mid-turn: {} (wait for the turn to end, or use --force)", b.join(", "))
+        }
         ServerPlan::Shutdown if dry => "session server: would shut down (sessions resume on the next open)".into(),
         ServerPlan::Shutdown => {
             session::shutdown_quiet()?;
@@ -377,23 +364,6 @@ mod tests {
         assert!(info("old").outdated());
         assert!(!info(NOW).outdated());
         assert!(ServerInfo { proto: 2, build: None, started: 0 }.outdated());
-    }
-
-    #[test]
-    fn staleness_is_judged_against_the_installed_build() {
-        // everything on the installed build, TUI too: nothing old
-        assert_eq!(staleness("B", "B", Some(Some("B")), Some(Some("B"))), Staleness::default());
-        // old TUI, parts already restarted onto the installed build: only the TUI is old
-        let s = staleness("A", "B", Some(Some("B")), Some(Some("B")));
-        assert_eq!(s, Staleness { tui_old: true, dispatcher_old: false, server_old: false });
-        // parts still on the old build while the TUI is current
-        let s = staleness("B", "B", Some(Some("A")), Some(None));
-        assert_eq!(s, Staleness { tui_old: false, dispatcher_old: true, server_old: true });
-        // not running parts are never old
-        assert_eq!(staleness("B", "B", None, None), Staleness::default());
-        // old TUI and old dispatcher
-        let s = staleness("A", "B", Some(Some("A")), None);
-        assert!(s.tui_old && s.dispatcher_old && !s.server_old);
     }
 
     #[test]

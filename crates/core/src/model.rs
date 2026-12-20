@@ -1,16 +1,7 @@
 //! Statuses and transitions.
 
-pub const TASK_STATUSES: &[&str] = &[
-    "backlog",
-    "todo",
-    "in_progress",
-    "needs_input",
-    "impediment",
-    "review",
-    "done",
-    "failed",
-    "cancelled",
-];
+pub const TASK_STATUSES: &[&str] =
+    &["backlog", "todo", "in_progress", "needs_input", "impediment", "review", "done", "failed", "cancelled"];
 pub const SUB_STATUSES: &[&str] = &["todo", "doing", "done", "failed", "cancelled"];
 
 /// Statuses where a task waits for the human.
@@ -86,6 +77,12 @@ pub fn task_transition_ok(from: &str, to: &str) -> bool {
     )
 }
 
+/// Moves the dispatcher / lead runs make by themselves: the table above, plus "stuck → Impediment"
+/// from any open status (a failed run, a dead lead), which `tf mv` only allows with `--force`.
+pub fn auto_transition_ok(from: &str, to: &str) -> bool {
+    task_transition_ok(from, to) || (to == "impediment" && matches!(from, "todo" | "in_progress" | "needs_input" | "review"))
+}
+
 pub fn is_sub_id(id: &str) -> bool {
     id.contains('.')
 }
@@ -93,6 +90,15 @@ pub fn is_sub_id(id: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn auto_moves() {
+        assert!(auto_transition_ok("todo", "in_progress"));
+        assert!(auto_transition_ok("in_progress", "backlog"));
+        assert!(auto_transition_ok("todo", "impediment"));
+        assert!(!auto_transition_ok("done", "impediment"));
+        assert!(!auto_transition_ok("backlog", "in_progress"));
+    }
 
     #[test]
     fn pause_transitions() {

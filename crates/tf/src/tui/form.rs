@@ -1,3 +1,6 @@
+// No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
+#![deny(clippy::disallowed_methods)]
+
 //! The task form: opened with E (edit) and n (new task). Two tabs: Settings (one row per field:
 //! label · value · where it comes from) and Description (the multi-line editor, nothing else).
 //! Nothing is saved until ctrl+s (or enter on the Description tab); esc cancels.
@@ -89,13 +92,23 @@ impl Form {
         add(
             ROWS[1],
             self.model.clone(),
-            lock(R_MODEL).unwrap_or_else(|| if m_inh { format!("(project: {})", self.project_model) } else { format!("(project: {}) ← → change", self.project_model) }),
+            lock(R_MODEL).unwrap_or_else(|| {
+                if m_inh {
+                    format!("(project: {})", self.project_model)
+                } else {
+                    format!("(project: {}) ← → change", self.project_model)
+                }
+            }),
             self.model != self.project_model && !m_inh,
             m_inh || !self.early(),
         );
         let e_inh = !self.effort_set && self.effort == self.orig_effort;
         let pe = if self.project_effort.is_empty() { "claude default" } else { self.project_effort.as_str() };
-        let (ev, es) = if self.effort == "default" { ("project".to_string(), format!("(= {pe})")) } else { (self.effort.clone(), format!("(project: {pe})")) };
+        let (ev, es) = if self.effort == "default" {
+            ("project".to_string(), format!("(= {pe})"))
+        } else {
+            (self.effort.clone(), format!("(project: {pe})"))
+        };
         add(ROWS[2], ev, lock(R_EFFORT).unwrap_or(es), self.effort != "default" && !e_inh, e_inh || !self.early());
         let (bv, bs, bb) = match self.browser.as_str() {
             "" => ("project".to_string(), format!("(= {})", self.project_browser), false),
@@ -110,7 +123,11 @@ impl Form {
         }
         let bl = if self.blocked_by.is_empty() { "—".to_string() } else { self.blocked_by.clone() };
         add(ROWS[5], bl, lock(5).unwrap(), false, true);
-        let (rv, rs) = if self.risk.is_empty() { ("—".to_string(), "(set by the lead)".to_string()) } else { (self.risk.clone(), "(set by the lead, read-only here)".to_string()) };
+        let (rv, rs) = if self.risk.is_empty() {
+            ("—".to_string(), "(set by the lead)".to_string())
+        } else {
+            (self.risk.clone(), "(set by the lead, read-only here)".to_string())
+        };
         add(ROWS[6], rv, rs, false, true);
         if let Some(why) = self.locked(R_REPOS) {
             let v = if self.repos.is_empty() { "all".to_string() } else { self.repos.join(", ") };
@@ -120,7 +137,13 @@ impl Form {
         } else if self.repos.is_empty() {
             add(ROWS[7], "all".into(), format!("(all {} repos of the project)  enter: choose", self.project_repos.len()), false, true);
         } else {
-            add(ROWS[7], self.repos.join(", "), format!("({} of {})  enter: choose", self.repos.len(), self.project_repos.len()), true, false);
+            add(
+                ROWS[7],
+                self.repos.join(", "),
+                format!("({} of {})  enter: choose", self.repos.len(), self.project_repos.len()),
+                true,
+                false,
+            );
         }
         v
     }
@@ -203,7 +226,7 @@ impl App {
             Ok(f)
         })();
         match r {
-            Ok(f) => self.form = Some(f),
+            Ok(f) => self.show_form(f),
             Err(e) => self.flash(format!("{e:#}"), true),
         }
     }
@@ -216,11 +239,11 @@ impl App {
         f.model = f.project_model.clone();
         f.orig_model = f.model.clone();
         f.open_text(R_TITLE);
-        self.form = Some(f);
+        self.show_form(f);
     }
 
     pub(super) fn form_key(&mut self, k: KeyEvent) {
-        let Some(f) = self.form.as_mut() else { return };
+        let Some(f) = self.form_mut() else { return };
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         // the repos picker is open: ↑↓ move, space toggles, enter / esc close
         if let Some(cur) = f.pick {
@@ -277,7 +300,7 @@ impl App {
         }
         // keys that work on both tabs (the older editor's keys stay as aliases)
         match k.code {
-            KeyCode::Esc => return self.form = None,
+            KeyCode::Esc => return self.close_overlay(OverlayKind::Form),
             KeyCode::Char('s' | 'S') if ctrl => return self.save_form(),
             KeyCode::Tab | KeyCode::BackTab => {
                 f.tab = 1 - f.tab;
@@ -334,7 +357,7 @@ impl App {
 
     /// Changes one row: d = ±1 steps a choice, 2 = enter (a text row opens its input, a choice steps).
     fn form_change(&mut self, row: usize, d: i32) {
-        let Some(f) = self.form.as_mut() else { return };
+        let Some(f) = self.form_mut() else { return };
         f.row = row;
         if let Some(why) = f.locked(row) {
             let m = format!("{}: {why}", ROWS[row]);
@@ -356,7 +379,7 @@ impl App {
     }
 
     pub(super) fn form_click(&mut self, col: u16, row: u16) {
-        let Some(f) = self.form.as_mut() else { return };
+        let Some(f) = self.form_mut() else { return };
         let r = f.rect.get();
         if col <= r.x || col + 1 >= r.x + r.width || row <= r.y || row + 1 >= r.y + r.height {
             return;
@@ -381,7 +404,7 @@ impl App {
     }
 
     fn save_form(&mut self) {
-        let Some(f) = self.form.as_ref() else { return };
+        let Some(f) = self.form() else { return };
         let desc = f.desc.buf.trim().to_string();
         let title = f.title.trim().to_string();
         match &f.id {
@@ -397,28 +420,42 @@ impl App {
                     browser: (f.browser != f.orig_browser).then(|| f.browser.clone()),
                     expect_desc: Some(f.orig_desc.clone()),
                 };
-                self.form = None;
+                self.close_overlay(OverlayKind::Form);
                 self.act(|t| ops::edit_task(t, &id, &e, WHO));
             }
             None => {
                 if title.is_empty() {
-                    let f = self.form.as_mut().unwrap();
+                    let f = self.form_mut().unwrap();
                     f.tab = 0;
                     f.row = R_TITLE;
                     f.open_text(R_TITLE);
                     return self.flash("a task needs a title", true);
                 }
-                let (model, effort, browser, base, repos) = (f.model.clone(), f.effort.clone(), f.browser.clone(), f.base.clone(), f.repos.clone());
+                let (model, effort, browser, base, repos) =
+                    (f.model.clone(), f.effort.clone(), f.browser.clone(), f.base.clone(), f.repos.clone());
                 let pm = f.project_model.clone();
-                self.form = None;
+                self.close_overlay(OverlayKind::Form);
                 let mut new_id = String::new();
                 let tui_cb = self.tui_created_by();
                 self.act(|t| {
                     let m = (model != pm).then(|| model.clone());
-                    let id = t.create(NewTask { title, description: desc, base: Some(base).filter(|b| !b.is_empty()), model: m, repos, author: WHO.into(), created_by: tui_cb.clone(), ..Default::default() })?;
+                    let id = t.create(NewTask {
+                        title,
+                        description: desc,
+                        base: Some(base).filter(|b| !b.is_empty()),
+                        model: m,
+                        repos,
+                        author: WHO.into(),
+                        created_by: tui_cb.clone(),
+                        ..Default::default()
+                    })?;
                     new_id = id.clone();
                     if effort != "default" || !browser.is_empty() {
-                        let e = ops::TaskEdit { effort: (effort != "default").then(|| effort.clone()), browser: Some(browser).filter(|b| !b.is_empty()), ..Default::default() };
+                        let e = ops::TaskEdit {
+                            effort: (effort != "default").then(|| effort.clone()),
+                            browser: Some(browser).filter(|b| !b.is_empty()),
+                            ..Default::default()
+                        };
                         ops::edit_task(t, &id, &e, WHO)?;
                     }
                     Ok(format!("{id} created in Backlog (t: move to ToDo)"))
@@ -433,7 +470,7 @@ impl App {
     }
 
     pub(super) fn draw_form(&self, f: &mut Frame, area: Rect) {
-        let Some(fm) = &self.form else { return };
+        let Some(fm) = self.form() else { return };
         let w = area.width.saturating_sub(4).min(140);
         let h = (area.height.saturating_sub(2)).clamp(10.min(area.height), 30);
         let r = popup_rect(area, w, h, area.y + area.height.saturating_sub(h) / 2);
@@ -443,7 +480,8 @@ impl App {
             Some(id) => format!(" {id} · edit task "),
             None => " new task (Backlog) ".to_string(),
         };
-        let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Line::from(title).bold());
+        let block =
+            Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(Line::from(title).bold());
         let inner = block.inner(r);
         f.render_widget(block, r);
         let bar: Vec<Span> = TAB_NAMES
@@ -455,7 +493,8 @@ impl App {
             })
             .collect();
         let foot_h = 2.min(inner.height);
-        let body = Rect { x: inner.x, y: inner.y + 2.min(inner.height), width: inner.width, height: inner.height.saturating_sub(2 + foot_h) };
+        let body =
+            Rect { x: inner.x, y: inner.y + 2.min(inner.height), width: inner.width, height: inner.height.saturating_sub(2 + foot_h) };
         f.render_widget(Paragraph::new(Line::from(bar)), Rect { height: 1.min(inner.height), ..inner });
         let foot: Vec<Line> = if fm.tab == 0 {
             vec![
@@ -513,7 +552,10 @@ impl App {
                 vs = vs.reversed();
             }
             let marker = if sel { "▸ " } else { "  " };
-            let mut spans = vec![Span::styled(marker, Style::new().fg(Color::Yellow)), Span::styled(pad(rv.label, 13), if sel { Style::new().bold() } else { Style::new() })];
+            let mut spans = vec![
+                Span::styled(marker, Style::new().fg(Color::Yellow)),
+                Span::styled(pad(rv.label, 13), if sel { Style::new().bold() } else { Style::new() }),
+            ];
             match fm.text.as_ref().filter(|(row, _)| *row == i) {
                 Some((_, inp)) => spans.push(Span::styled(format!("{}▏", inp.buf), Style::new().fg(Color::Yellow).underlined())),
                 None => {
@@ -546,7 +588,9 @@ fn blank_form(p: &Project) -> Form {
         orig_base: String::new(),
         repos: vec![],
         orig_repos: vec![],
-        project_repos: crate::run::resolve_repos(p.path.as_deref().unwrap_or(std::path::Path::new("")), p.card.front.get_list("repos")).map(|r| r.0).unwrap_or_default(),
+        project_repos: crate::run::resolve_repos(p.path.as_deref().unwrap_or(std::path::Path::new("")), p.card.front.get_list("repos"))
+            .map(|r| r.0)
+            .unwrap_or_default(),
         pick: None,
         orig_desc: String::new(),
         model_set: false,

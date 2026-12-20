@@ -1,10 +1,12 @@
 mod accounts;
+mod adapters;
 mod auto;
 mod browser;
 mod daemon;
-mod dispatch_events;
 mod diag;
+mod dispatch_events;
 mod escalate;
+mod handoff;
 mod limit;
 mod ops;
 mod origin;
@@ -14,6 +16,8 @@ mod restart;
 mod run;
 mod session;
 mod stats;
+#[cfg(test)]
+mod test_env;
 mod tools;
 mod tui;
 mod update;
@@ -21,8 +25,8 @@ mod usage;
 
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
-use std::io::Read;
 use ops::{change_status, hist};
+use std::io::Read;
 use tf_core::model::{self, ATTENTION};
 use tf_core::store::{self, normalize_id, now_short, progress};
 use tf_core::{find_project, list_projects, Card, NewTask, Tracker};
@@ -146,9 +150,24 @@ enum Cmd {
         force: bool,
     },
     /// Ask the human a question (lead): → Needs input
-    Ask { id: String, #[arg(allow_hyphen_values = true)] question: String },
+    Ask {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        question: String,
+    },
+    /// Hand the task to a Chrome account (lead): write the Hand-off section first, then stop
+    NeedChrome {
+        id: String,
+        /// why the browser is needed, and which sites
+        #[arg(allow_hyphen_values = true)]
+        why: String,
+    },
     /// Answer questions: Needs input → In Progress
-    Answer { id: String, #[arg(allow_hyphen_values = true)] text: String },
+    Answer {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Accept a review: → Done (outcome success) or Failed (outcome failed)
     Accept { id: String },
     /// Close a task without doing it: → Cancelled (not from In Progress: pause it first)
@@ -168,15 +187,31 @@ enum Cmd {
         note: Option<String>,
     },
     /// Remove a closed task's copy (workspace: copy); the branch tf/T-N is kept
-    Cleanup { id: String, #[arg(long)] force: bool },
+    Cleanup {
+        id: String,
+        #[arg(long)]
+        force: bool,
+    },
     /// Create the copies (worktrees) of the repos chosen with `tf set T-N repos=a,b` and print the work path
     Workspace { id: String },
     /// Send back from review to ToDo with comments
-    Reject { id: String, #[arg(allow_hyphen_values = true)] text: String },
+    Reject {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Add a line to History
-    Note { id: String, #[arg(allow_hyphen_values = true)] text: String },
+    Note {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Add a line to Decisions
-    Decide { id: String, #[arg(allow_hyphen_values = true)] text: String },
+    Decide {
+        id: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Frontmatter fields: tf set T-1 risk=medium outcome=success
     Set {
         id: String,
@@ -203,7 +238,12 @@ enum Cmd {
         browser: Option<String>,
     },
     /// Replace a card section: tf section T-1 Acceptance "- [ ] …" ("-" reads stdin)
-    Section { id: String, name: String, #[arg(allow_hyphen_values = true)] text: String },
+    Section {
+        id: String,
+        name: String,
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+    },
     /// Tasks ready for a lead (ToDo, all blockers Done)
     Ready,
     /// Run the task's lead now (headless claude -p), streaming what it does
@@ -346,10 +386,7 @@ enum SessionCmd {
     #[command(hide = true)]
     Track,
     /// Print the shell command that continues a session outside tf (extra session name; default main)
-    Cmd {
-        project: String,
-        name: Option<String>,
-    },
+    Cmd { project: String, name: Option<String> },
     /// Rename an extra session
     Rename { project: String, from: String, to: String },
     /// Close an extra session: stop it and forget it (main can't be closed)
@@ -652,6 +689,10 @@ fn run() -> Result<()> {
             }
             println!("{id} → Needs input");
         }
+        Cmd::NeedChrome { id, why } => {
+            let mut t = tracker(&cli)?;
+            println!("{}", handoff::need_chrome(&mut t, id, why, &who, &accounts::load().0)?);
+        }
         Cmd::Answer { id, text } => {
             let mut t = tracker(&cli)?;
             println!("{}", ops::answer(&mut t, id, &stdin_if_dash(text)?, &who)?);
@@ -727,15 +768,18 @@ fn run() -> Result<()> {
                         c.front.set_list(k, &l)
                     }
                     "blocked_by" => {
-                        let l: Vec<String> =
-                            v.split(',').filter(|s| !s.trim().is_empty()).map(normalize_id).collect();
+                        let l: Vec<String> = v.split(',').filter(|s| !s.trim().is_empty()).map(normalize_id).collect();
                         c.front.set_list(k, &l)
                     }
                     _ => c.front.set(k, v),
                 }
             }
             // auto model selection: the lead's first risk rating may pick another model / effort
-            if who == "lead" && old_risk.is_empty() && pairs.iter().any(|p| p.starts_with("risk=") && p.len() > 5) && auto::is_on(&t.project.card.front) {
+            if who == "lead"
+                && old_risk.is_empty()
+                && pairs.iter().any(|p| p.starts_with("risk=") && p.len() > 5)
+                && auto::is_on(&t.project.card.front)
+            {
                 let c = t.get(&id)?;
                 let (using, now) = (c.front.get("lead_using").unwrap_or_default(), auto::pick(&t.project.card.front, &c.front, None));
                 if !using.is_empty() && using != now.key() {
@@ -754,7 +798,16 @@ fn run() -> Result<()> {
             }
             let mut t = tracker(&cli)?;
             let desc = desc.as_deref().map(stdin_if_dash).transpose()?;
-            let e = ops::TaskEdit { title: title.clone(), desc, model: model.clone(), effort: effort.clone(), base: base.clone(), browser: browser.clone(), repos: None, expect_desc: None };
+            let e = ops::TaskEdit {
+                title: title.clone(),
+                desc,
+                model: model.clone(),
+                effort: effort.clone(),
+                base: base.clone(),
+                browser: browser.clone(),
+                repos: None,
+                expect_desc: None,
+            };
             println!("{}", ops::edit_task(&mut t, id, &e, &author(&cli))?);
         }
         Cmd::Section { id, name, text } => {
@@ -876,7 +929,7 @@ fn blockers_str(t: &Tracker, c: &Card) -> String {
 fn last_question(c: &Card) -> String {
     c.section("Questions")
         .and_then(|s| s.lines().rev().find(|l| l.starts_with("- [")).map(String::from))
-        .map(|l| l.splitn(2, "] ").nth(1).unwrap_or("").to_string())
+        .map(|l| l.split_once("] ").map(|x| x.1).unwrap_or("").to_string())
         .unwrap_or_default()
 }
 
@@ -892,11 +945,7 @@ fn ls(t: &Tracker, all: bool) {
     let by = |s: &str| tasks.iter().filter(|c| c.status() == s).copied().collect::<Vec<_>>();
     println!("{}", t.project.name);
 
-    let att: Vec<&Card> = tasks
-        .iter()
-        .filter(|c| needs_you(c))
-        .copied()
-        .collect();
+    let att: Vec<&Card> = tasks.iter().filter(|c| needs_you(c)).copied().collect();
     if !att.is_empty() {
         println!("\nWAITING FOR YOU");
         for c in att {
@@ -1043,7 +1092,11 @@ mod author_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tasks")).unwrap();
         std::fs::write(dir.join("PROJECT.md"), "---\nname: p\n---\n").unwrap();
-        std::fs::write(dir.join("tasks/T-5.md"), "---\nid: T-5\ntitle: \"a\"\nstatus: in_progress\ncreated_by: \"p/s · claude c1\"\n---\n\n## History\n").unwrap();
+        std::fs::write(
+            dir.join("tasks/T-5.md"),
+            "---\nid: T-5\ntitle: \"a\"\nstatus: in_progress\ncreated_by: \"p/s · claude c1\"\n---\n\n## History\n",
+        )
+        .unwrap();
         std::fs::write(dir.join("tasks/T-6.md"), "---\nid: T-6\ntitle: \"b\"\nstatus: in_progress\n---\n\n## History\n").unwrap();
         let card = tf_core::card::Card::parse(std::path::PathBuf::from("PROJECT.md"), "---\nname: p\n---\n").unwrap();
         Tracker::load(store::Project { name: "p".into(), dir, path: None, card }).unwrap()

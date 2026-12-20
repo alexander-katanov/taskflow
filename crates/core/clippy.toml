@@ -1,0 +1,8 @@
+# core decides, it does not read the clock: rules take `now` as a parameter (see limit.rs, accounts.rs).
+# The few real clock readers (store::now_*, trace, archive::today) opt out with a local #[allow].
+# This file replaces the workspace clippy.toml for this crate only.
+disallowed-methods = [
+    "std::time::SystemTime::now",
+    "chrono::Local::now",
+    "chrono::Utc::now",
+]

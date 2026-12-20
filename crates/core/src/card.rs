@@ -69,11 +69,7 @@ impl Card {
     /// Section line range: (heading line index, end index = first line of the next section).
     fn section_range(lines: &[&str], name: &str) -> Option<(usize, usize)> {
         let start = lines.iter().position(|l| is_heading(l, name))?;
-        let end = lines[start + 1..]
-            .iter()
-            .position(|l| is_known_heading(l))
-            .map(|p| start + 1 + p)
-            .unwrap_or(lines.len());
+        let end = lines[start + 1..].iter().position(|l| is_known_heading(l)).map(|p| start + 1 + p).unwrap_or(lines.len());
         Some((start, end))
     }
 
@@ -145,8 +141,20 @@ impl Card {
 }
 
 /// The card's own sections. Any other `## X` line is text of the section before it.
-pub const KNOWN_SECTIONS: &[&str] =
-    &["Description", "Task", "Acceptance", "Plan", "Questions", "Decisions", "History", "Summary", "Result", "Review", "PR status", "Review feedback"];
+pub const KNOWN_SECTIONS: &[&str] = &[
+    "Description",
+    "Task",
+    "Acceptance",
+    "Plan",
+    "Questions",
+    "Decisions",
+    "History",
+    "Summary",
+    "Result",
+    "Review",
+    "PR status",
+    "Review feedback",
+];
 
 fn is_known_heading(line: &str) -> bool {
     KNOWN_SECTIONS.iter().any(|n| is_heading(line, n))

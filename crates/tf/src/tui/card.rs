@@ -1,3 +1,6 @@
+// No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
+#![deny(clippy::disallowed_methods)]
+
 use super::*;
 
 pub(super) fn author_color(who: &str) -> Color {
@@ -69,7 +72,10 @@ pub(super) fn entry_lines(s: &str, width: usize, rounds: bool) -> Vec<Line<'stat
             Some((head, text, new_round)) => {
                 if rounds && new_round {
                     if !first_round {
-                        out.push(Line::styled(format!("  {}", "─".repeat(width.saturating_sub(4).max(1))), Style::new().fg(Color::DarkGray)));
+                        out.push(Line::styled(
+                            format!("  {}", "─".repeat(width.saturating_sub(4).max(1))),
+                            Style::new().fg(Color::DarkGray),
+                        ));
                     }
                     first_round = false;
                 }
@@ -127,8 +133,18 @@ pub(super) fn attention_banner(c: &Card) -> Option<(Color, Vec<Line<'static>>)> 
         "review" => {
             let outcome = c.front.get("outcome");
             if !matches!(outcome.as_deref(), Some("success" | "failed")) {
-                let head = "◆ Waiting for you: review. The lead set no outcome (success / failed): read the Summary and decide.".to_string();
-                let keys = vec![key("y"), Span::raw(" accept → Done   "), key("f"), Span::raw(" accept → Failed   "), key("r"), Span::raw(" send back to ToDo   "), key("C"), Span::raw(" close")];
+                let head =
+                    "◆ Waiting for you: review. The lead set no outcome (success / failed): read the Summary and decide.".to_string();
+                let keys = vec![
+                    key("y"),
+                    Span::raw(" accept → Done   "),
+                    key("f"),
+                    Span::raw(" accept → Failed   "),
+                    key("r"),
+                    Span::raw(" send back to ToDo   "),
+                    key("C"),
+                    Span::raw(" close"),
+                ];
                 return Some((Color::Magenta, vec![Line::styled(head, Style::new().fg(Color::Magenta).bold()), Line::from(keys)]));
             }
             let failed = outcome.as_deref() == Some("failed");
@@ -138,13 +154,35 @@ pub(super) fn attention_banner(c: &Card) -> Option<(Color, Vec<Line<'static>>)> 
                 "◆ Waiting for you: review. Read the lead's Summary below and try its \"How to check\" steps.".to_string()
             };
             let to = if failed { " accept → Failed   " } else { " accept → Done   " };
-            (Color::Magenta, head, vec![key("y"), Span::raw(to), key("r"), Span::raw(" send back to ToDo with what to fix   "), key("C"), Span::raw(" close (cancel)")])
+            (
+                Color::Magenta,
+                head,
+                vec![
+                    key("y"),
+                    Span::raw(to),
+                    key("r"),
+                    Span::raw(" send back to ToDo with what to fix   "),
+                    key("C"),
+                    Span::raw(" close (cancel)"),
+                ],
+            )
         }
-        "needs_input" => (Color::Yellow, format!("? Waiting for you: the lead asks: {}", last_question(c)), vec![key("a"), Span::raw(" answer   "), key("C"), Span::raw(" close (cancel)")]),
+        "needs_input" => (
+            Color::Yellow,
+            format!("? Waiting for you: the lead asks: {}", last_question(c)),
+            vec![key("a"), Span::raw(" answer   "), key("C"), Span::raw(" close (cancel)")],
+        ),
         "impediment" => (
             Color::Red,
             format!("⚠ Waiting for you: the lead is blocked: {}", impediment_reason(c)),
-            vec![key("p"), Span::raw(" fixed it, resume   "), key("t"), Span::raw(" back to ToDo   "), key("C"), Span::raw(" close (cancel)")],
+            vec![
+                key("p"),
+                Span::raw(" fixed it, resume   "),
+                key("t"),
+                Span::raw(" back to ToDo   "),
+                key("C"),
+                Span::raw(" close (cancel)"),
+            ],
         ),
         "done" if c.front.get("delivered").as_deref() == Some("failed") => {
             (Color::Red, "⚠ Waiting for you: delivery failed, see History.".to_string(), vec![key("p"), Span::raw(" retry delivery")])
@@ -154,7 +192,7 @@ pub(super) fn attention_banner(c: &Card) -> Option<(Color, Vec<Line<'static>>)> 
     Some((color, vec![Line::styled(head, Style::new().fg(color).bold()), Line::from(keys)]))
 }
 
-pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize) -> Vec<Line<'static>> {
+pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Vec<Line<'static>> {
     let st = c.status();
     let mut out = vec![];
     let mut meta = vec![Span::styled(model::label(&st), Style::new().fg(status_color(&st)).bold())];
@@ -175,14 +213,14 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize) -> Vec<Line<'stati
         add(format!("lead {m}"));
     }
     let eff_browser = c.front.get("browser").filter(|b| !b.is_empty()).or_else(|| t.project.card.front.get("browser"));
-    if (c.front.get("lead_browser").as_deref() == Some("chrome") && run::running_lead(t, &c.id()).is_some()) || eff_browser.as_deref() == Some("chrome") {
+    if (c.front.get("lead_browser").as_deref() == Some("chrome") && io.lead_running) || eff_browser.as_deref() == Some("chrome") {
         add("🌐 chrome".into());
     }
-    if let Some(h) = crate::browser::waiting_for(t, c).filter(|_| !crate::phase::run_alive(t, &c.id())) {
+    if let Some(h) = &io.browser_wait {
         add(format!("⏳ waiting for browser ({h})"));
     }
     let mut phase_span = None;
-    if let Some(v) = crate::phase::view(t, c) {
+    if let Some(v) = &io.phase {
         let col = match v.level {
             crate::phase::Level::Warn => Color::Yellow,
             crate::phase::Level::Dim => Color::DarkGray,
@@ -190,7 +228,7 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize) -> Vec<Line<'stati
         };
         phase_span = Some(Span::styled(format!("{} {}", v.icon, v.long), Style::new().fg(col)));
     }
-    let spent = crate::usage::dir_usage(&t.project.runs_dir().join(c.id()));
+    let spent = io.spent;
     if !spent.is_empty() {
         add(format!("≈ {}", spent.label()));
     }
@@ -257,7 +295,10 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize) -> Vec<Line<'stati
             out.push(Line::from(spans));
             let review = s.section("Review").and_then(|r| r.lines().rev().find(|l| !l.trim().is_empty()).map(String::from));
             if let Some(r) = review {
-                out.push(Line::styled(format!("{}    review: {}", "  ".repeat(depth), one_line(&r, 200)), Style::new().fg(Color::DarkGray)));
+                out.push(Line::styled(
+                    format!("{}    review: {}", "  ".repeat(depth), one_line(&r, 200)),
+                    Style::new().fg(Color::DarkGray),
+                ));
             }
         }
     }

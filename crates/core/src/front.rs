@@ -67,10 +67,7 @@ fn parse_list(v: Option<String>) -> Vec<String> {
         None => vec![],
         Some(v) => {
             let v = v.trim().trim_start_matches('[').trim_end_matches(']');
-            v.split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
+            v.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect()
         }
     }
 }

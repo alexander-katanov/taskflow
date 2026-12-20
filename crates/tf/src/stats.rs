@@ -4,12 +4,12 @@
 //! never command text, paths, prompts or file contents. `tf stats push` copies them into a clone of
 //! a (private) stats repo set in `~/.taskflow/config.yml`.
 
+use crate::adapters::{Git, Procs, RealGit, RealProcs};
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tf_core::store::home;
 use tf_core::{Project, Tracker};
 
@@ -31,7 +31,11 @@ fn str_of<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
 }
 
 fn tool_name(n: &str) -> String {
-    if n == "Task" { "Agent".into() } else { n.to_string() }
+    if n == "Task" {
+        "Agent".into()
+    } else {
+        n.to_string()
+    }
 }
 
 /// The records of one run log (none if it has no `init` event).
@@ -80,7 +84,11 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
     for v in &events {
         let role = match str_of(v, "parent_tool_use_id") {
             None => lead_role.to_string(),
-            Some(p) => agents.get(p).map(|a| a.0.clone()).or_else(|| str_of(v, "subagent_type").map(String::from)).unwrap_or_else(|| "subagent".into()),
+            Some(p) => agents
+                .get(p)
+                .map(|a| a.0.clone())
+                .or_else(|| str_of(v, "subagent_type").map(String::from))
+                .unwrap_or_else(|| "subagent".into()),
         };
         for b in blocks(v) {
             if let Some(n) = str_of(b, "name") {
@@ -106,7 +114,13 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
             } else {
                 lead_model.clone()
             };
-            let effort = if lead { c.lead_effort.clone() } else if worker { c.worker_effort.clone() } else { String::new() };
+            let effort = if lead {
+                c.lead_effort.clone()
+            } else if worker {
+                c.worker_effort.clone()
+            } else {
+                String::new()
+            };
             let unused: Vec<&String> = avail.iter().filter(|t| !tools.contains_key(*t)).collect();
             let mut rec = json!({
                 "time": time, "machine": machine, "project": c.project, "task": c.task,
@@ -124,7 +138,9 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
 
 /// Names in `Turn on <name> for <role>` phrases of `text` (name, role).
 fn turn_on_phrases(text: &str) -> Vec<(String, String)> {
-    let word = |s: &str| -> String { s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '/')).trim_end_matches(':').to_string() };
+    let word = |s: &str| -> String {
+        s.trim_matches(|c: char| !(c.is_alphanumeric() || c == '_' || c == '-' || c == ':' || c == '/')).trim_end_matches(':').to_string()
+    };
     let mut out = vec![];
     for part in text.split("Turn on ").skip(1) {
         let mut it = part.split_whitespace();
@@ -223,11 +239,19 @@ pub fn config_get(key: &str) -> Option<String> {
 
 pub fn machine() -> String {
     let name = config_get("machine").or_else(|| {
-        let o = Command::new("hostname").output().ok()?;
+        let o = RealProcs.output_with("hostname".as_ref(), &mut |_| {}).ok()?;
         Some(String::from_utf8_lossy(&o.stdout).trim().to_string())
     });
-    let clean: String = name.unwrap_or_default().chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' }).collect();
-    if clean.is_empty() { "unknown".into() } else { clean }
+    let clean: String = name
+        .unwrap_or_default()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if clean.is_empty() {
+        "unknown".into()
+    } else {
+        clean
+    }
 }
 
 // ---- storing ----
@@ -261,7 +285,12 @@ fn ctx_for(t: &Tracker, task: &str, log: &Path, deliver: bool) -> Ctx {
     let eff = |k: &str| f.get(k).filter(|e| !e.is_empty()).unwrap_or_else(|| "default".into());
     let stem = log.file_stem().and_then(|s| s.to_str()).unwrap_or("");
     let run_no = stem.rsplit("-run").next().and_then(|n| n.parse().ok()).unwrap_or(0);
-    let lead_effort = t.get(task).ok().and_then(|c| c.front.get("lead_effort")).filter(|e| !e.is_empty() && e != "default").unwrap_or_else(|| eff("lead_effort"));
+    let lead_effort = t
+        .get(task)
+        .ok()
+        .and_then(|c| c.front.get("lead_effort"))
+        .filter(|e| !e.is_empty() && e != "default")
+        .unwrap_or_else(|| eff("lead_effort"));
     Ctx {
         project: t.project.name.clone(),
         task: task.to_string(),
@@ -301,15 +330,19 @@ pub fn rebuild(p: &Project) -> Result<usize> {
     let t = Tracker::load(p.clone())?;
     let machine = machine();
     let mut recs = vec![];
-    let mut tasks: Vec<PathBuf> = fs::read_dir(p.runs_dir()).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+    let mut tasks: Vec<PathBuf> =
+        fs::read_dir(p.runs_dir()).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect()).unwrap_or_default();
     tasks.sort();
     for dir in tasks {
         let task = dir.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        let mut logs: Vec<PathBuf> = fs::read_dir(&dir).map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect()).unwrap_or_default();
+        let mut logs: Vec<PathBuf> = fs::read_dir(&dir)
+            .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect())
+            .unwrap_or_default();
         logs.sort();
         for log in logs {
             let Ok(text) = fs::read_to_string(&log) else { continue };
-            let run_no = log.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit("-run").next()).and_then(|n| n.parse().ok()).unwrap_or(0);
+            let run_no =
+                log.file_stem().and_then(|s| s.to_str()).and_then(|s| s.rsplit("-run").next()).and_then(|n| n.parse().ok()).unwrap_or(0);
             let ctx = ctx_for(&t, &task, &log, is_delivery(&t, &task, run_no));
             recs.extend(parse_log(&text, &ctx, &machine));
         }
@@ -320,13 +353,17 @@ pub fn rebuild(p: &Project) -> Result<usize> {
 
 /// Tool calls and turn-on requests per role (`lead`, `tf-worker`, ...) in the last `days` days, from
 /// the project's stored stats (rebuilt from the run logs when there are none). The bool: any records.
-pub fn usage(p: &Project, days: i64) -> (BTreeMap<String, BTreeMap<String, u64>>, BTreeMap<String, BTreeMap<String, u64>>, bool) {
+/// Counts per role, then per tool.
+pub type RoleCounts = BTreeMap<String, BTreeMap<String, u64>>;
+
+pub fn usage(p: &Project, days: i64) -> (RoleCounts, RoleCounts, bool) {
     if !stats_file(p).exists() {
         let _ = rebuild(p);
     }
     let cutoff = (chrono::Utc::now() - chrono::Duration::days(days)).format("%Y-%m-%dT%H:%M:%S").to_string();
-    let recs: Vec<Value> = read_records(&stats_file(p)).into_iter().filter(|r| str_of(r, "time").unwrap_or("") >= cutoff.as_str()).collect();
-    let (mut calls, mut req): (BTreeMap<String, BTreeMap<String, u64>>, BTreeMap<String, BTreeMap<String, u64>>) = Default::default();
+    let recs: Vec<Value> =
+        read_records(&stats_file(p)).into_iter().filter(|r| str_of(r, "time").unwrap_or("") >= cutoff.as_str()).collect();
+    let (mut calls, mut req): (RoleCounts, RoleCounts) = Default::default();
     for r in &recs {
         let role = str_of(r, "role").unwrap_or("").to_string();
         for (key, out) in [("tools", &mut calls), ("requested", &mut req)] {
@@ -424,16 +461,8 @@ pub fn render(recs: &[Value]) -> String {
 // ---- tf stats push ----
 
 #[track_caller]
-fn git(dir: &Path, args: &[&str]) -> Result<String> {
-    let mut sp = tf_core::trace::command("git", args, dir);
-    let o = Command::new("git").args(args).current_dir(dir).output().context("failed to run git")?;
-    if !o.status.success() {
-        if !(o.stderr.is_empty() && args.contains(&"-q") && args.contains(&"--verify")) {
-            sp.fail();
-        }
-        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim());
-    }
-    Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
+fn git(g: &dyn Git, dir: &Path, args: &[&str]) -> Result<String> {
+    g.run(dir, args, std::time::Duration::from_secs(300))
 }
 
 /// Merge `local` into `existing` by (run, role); returns the merged lines, oldest first.
@@ -453,24 +482,29 @@ pub fn merge(existing: Vec<Value>, local: Vec<Value>) -> Vec<Value> {
 pub fn sync_repo(repo: &Path, url: &str) -> Result<()> {
     if !repo.join(".git").exists() {
         let _c = tf_core::trace::command("git", &["clone"], repo);
-        let o = Command::new("git").args(["clone", url]).arg(repo).output().context("failed to run git")?;
+        let o = RealProcs
+            .output_with("git".as_ref(), &mut |c| {
+                c.args(["clone", url]).arg(repo);
+            })
+            .context("failed to run git")?;
         if !o.status.success() {
             bail!("git clone {url}: {}", String::from_utf8_lossy(&o.stderr).trim());
         }
-    } else if git(repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
-        git(repo, &["pull", "--rebase", "-q"])?;
+    } else if git(&RealGit, repo, &["rev-parse", "--verify", "-q", "HEAD"]).is_ok() {
+        git(&RealGit, repo, &["pull", "--rebase", "-q"])?;
     }
     Ok(())
 }
 
 /// Stage everything, commit and push; false when there was nothing to commit.
 pub fn commit_push(repo: &Path, msg: &str) -> Result<bool> {
-    git(repo, &["add", "-A"])?;
-    if git(repo, &["status", "--porcelain"])?.is_empty() {
+    let g = &RealGit;
+    git(g, repo, &["add", "-A"])?;
+    if git(g, repo, &["status", "--porcelain"])?.is_empty() {
         return Ok(false);
     }
-    git(repo, &["commit", "-q", "-m", msg])?;
-    git(repo, &["push", "-q", "-u", "origin", "HEAD"])?;
+    git(g, repo, &["commit", "-q", "-m", msg])?;
+    git(g, repo, &["push", "-q", "-u", "origin", "HEAD"])?;
     Ok(true)
 }
 
@@ -514,7 +548,16 @@ mod tests {
     use super::*;
 
     fn ctx(deliver: bool) -> Ctx {
-        Ctx { project: "p".into(), task: "T-1".into(), run_id: "T-1/x-run1".into(), run_no: 1, deliver, lead_effort: "medium".into(), worker_effort: "low".into(), worker_model: "haiku".into() }
+        Ctx {
+            project: "p".into(),
+            task: "T-1".into(),
+            run_id: "T-1/x-run1".into(),
+            run_no: 1,
+            deliver,
+            lead_effort: "medium".into(),
+            worker_effort: "low".into(),
+            worker_model: "haiku".into(),
+        }
     }
 
     const LOG: &str = r#"{"type":"system","subtype":"init","model":"m-lead","written_at":"2026-12-03T23:32:24.776Z","tools":["Bash","Read","Task","Edit"]}

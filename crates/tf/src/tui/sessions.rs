@@ -1,3 +1,6 @@
+// No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
+#![deny(clippy::disallowed_methods)]
+
 use super::*;
 
 impl App {
@@ -186,7 +189,10 @@ impl App {
                 self.refresh();
                 let old = kept.map(|k| format!("; the old one is kept as '{k}'")).unwrap_or_default();
                 if session::outside_writer(id) {
-                    self.flash(format!("main adopted {id}{old}. Warning: another claude seems to write to it — close that one first"), true);
+                    self.flash(
+                        format!("main adopted {id}{old}. Warning: another claude seems to write to it — close that one first"),
+                        true,
+                    );
                 } else {
                     self.flash(format!("main adopted {id}{old}"), false);
                 }
@@ -239,7 +245,7 @@ impl App {
         };
         if let Some(info) = session::outdated_server() {
             // an older server ignores or rejects the restart: offer to restart the server itself
-            self.input = Some(Input::new(
+            self.show_input(Input::new(
                 InputKind::Confirm(name.clone(), Action::RestartServer),
                 format!("{}: R restart it? All sessions stop and resume on the next open (y / esc)", info.older_message()),
             ));
@@ -247,7 +253,7 @@ impl App {
         }
         let busy = s.is_busy();
         if busy {
-            self.input = Some(Input::new(
+            self.show_input(Input::new(
                 InputKind::Confirm(name.clone(), Action::RestartSession),
                 format!("Restart session '{name}'? Claude is busy; the turn in progress is cut (y / esc)"),
             ));
@@ -275,7 +281,7 @@ impl App {
         self.flash(format!("copied: {cmd}"), false);
         self.refresh_live();
         if self.live.iter().any(|s| s.project == project && s.name == name) {
-            self.input = Some(Input::new(
+            self.show_input(Input::new(
                 InputKind::Confirm(name.clone(), Action::StopSession),
                 format!("copied: {short} — '{name}' is also running in tf; two writers clash. Stop it in tf? (y stop / n keep; the next open resumes it)"),
             ));
@@ -313,7 +319,7 @@ impl App {
         }
         q.push_str(" (y / any other key: no)");
         let force = if busy.is_empty() { "" } else { "force" };
-        self.input = Some(Input::new(InputKind::Confirm(force.into(), Action::RestartTf), q));
+        self.show_input(Input::new(InputKind::Confirm(force.into(), Action::RestartTf), q));
     }
 
     /// Restarts what is old (the dispatcher, the session server); running leads are not touched.
@@ -408,7 +414,7 @@ impl App {
         }
         if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
             if self.is_live(&self.cur_project().unwrap_or_default(), &name) {
-                self.input = Some(Input::new(
+                self.show_input(Input::new(
                     InputKind::Confirm(name.clone(), Action::CloseSession),
                     format!("Close terminal '{t}'? Its shell is running and ends (y / esc)"),
                 ));
@@ -420,7 +426,7 @@ impl App {
         if name == session::MAIN {
             self.flash("main session can't be closed", true);
         } else if self.cur_project().is_some_and(|p| self.is_live(&p, &name)) {
-            self.input = Some(Input::new(
+            self.show_input(Input::new(
                 InputKind::Confirm(name.clone(), Action::CloseSession),
                 format!("Close session '{name}'? Its claude is running and the conversation is forgotten (y / esc)"),
             ));
@@ -434,7 +440,7 @@ impl App {
     pub(super) fn open_project_picker(&mut self) {
         let start = std::env::current_dir().unwrap_or_else(|_| store::expand_tilde("~"));
         let known = self.spaces.iter().filter_map(|s| s.project.path.clone()).collect();
-        self.picker = Some(Picker::new(start, known));
+        self.show_picker(Picker::new(start, known));
     }
 
     pub(super) fn ask_remove_project(&mut self, i: usize) {
@@ -446,9 +452,12 @@ impl App {
         }
         let live = self.live.iter().filter(|l| l.project == name).count() + self.live_terms.iter().filter(|l| l.project == name).count();
         let stops = if live > 0 { format!("its {live} running session(s) / terminal(s) stop, ") } else { String::new() };
-        self.input = Some(Input::new(
+        self.show_input(Input::new(
             InputKind::Confirm(name.clone(), Action::RemoveProject),
-            format!("Remove project '{name}' from tf? {stops}its tasks and runs move to {}/removed/ (the repo folder is not touched) (y / esc)", store::home().display()),
+            format!(
+                "Remove project '{name}' from tf? {stops}its tasks and runs move to {}/removed/ (the repo folder is not touched) (y / esc)",
+                store::home().display()
+            ),
         ));
     }
 
@@ -498,7 +507,7 @@ impl App {
         }
         if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
             self.open_input(InputKind::RenameTerminal(t.to_string()), format!("Rename terminal '{t}' — new name"));
-            if let Some(inp) = self.input.as_mut() {
+            if let Some(inp) = self.input_mut() {
                 inp.set(t.to_string());
             }
             return;
@@ -508,7 +517,7 @@ impl App {
             return;
         }
         self.open_input(InputKind::RenameSession(name.clone()), format!("Rename session '{name}' — new name"));
-        if let Some(inp) = self.input.as_mut() {
+        if let Some(inp) = self.input_mut() {
             inp.set(name);
         }
     }
@@ -552,7 +561,7 @@ impl App {
             Err(e) => {
                 // keep what was typed so the name can be fixed instead of retyped
                 self.ask_new_terminal();
-                if let Some(inp) = self.input.as_mut() {
+                if let Some(inp) = self.input_mut() {
                     inp.set(name.to_string());
                 }
                 self.flash(format!("{e:#}"), true);
@@ -628,7 +637,13 @@ impl App {
                     self.screen.process(&b);
                 }
                 session::Event::Exited(code) => {
-                    end = Some((format!("{name} session ended (exit {}); c starts it again and resumes the conversation", code.map_or("?".into(), |c| c.to_string())), false));
+                    end = Some((
+                        format!(
+                            "{name} session ended (exit {}); c starts it again and resumes the conversation",
+                            code.map_or("?".into(), |c| c.to_string())
+                        ),
+                        false,
+                    ));
                     break;
                 }
                 session::Event::Error(e) => {
@@ -761,6 +776,7 @@ pub(super) fn terminal_rows(terms: &[String]) -> Vec<Row> {
 
 /// A session row `w` cells wide: unseen dot, live dot, the name; an extra session ends with ⧉ ↻ ✎ ✕ (main: ⧉ ↻ only),
 /// and its name is cut (…) to keep them on a narrow pane.
+#[cfg(test)] // the tests' shorthand for `session_line_on` without an account
 pub(super) fn session_line(name: &str, w: usize, unseen: bool, live: bool) -> Line<'static> {
     session_line_on(name, w, unseen, live, None)
 }
@@ -883,17 +899,17 @@ impl App {
     /// `f` in the dispatcher view: the list of filters, the active one under the cursor.
     pub(super) fn open_disp_pick(&mut self) {
         let cur = self.spaces.get(self.cur).map(|s| s.project.name.clone()).unwrap_or_default();
-        let choices = dispatch_events::filter_choices(&dispatch_events::tail(300), &cur);
+        let choices = dispatch_events::filter_choices(&dispatch_events::tail(300), &cur); // a key handler, not a draw
         let at = choices.iter().position(|c| *c == self.disp_filter).unwrap_or(0);
-        self.disp_pick = Some((choices, at));
+        self.show_disp_pick((choices, at));
     }
 
     /// Keys of the filter list: ↑↓ move, enter picks (and saves), esc closes.
     pub(super) fn disp_pick_key(&mut self, k: KeyEvent) {
-        let Some((choices, at)) = self.disp_pick.as_mut() else { return };
+        let Some((choices, at)) = self.disp_pick_mut() else { return };
         let last = choices.len().saturating_sub(1);
         match k.code {
-            KeyCode::Esc | KeyCode::Char('q') => self.disp_pick = None,
+            KeyCode::Esc | KeyCode::Char('q') => self.close_overlay(OverlayKind::DispPick),
             KeyCode::Up | KeyCode::Char('k') => *at = at.saturating_sub(1),
             KeyCode::Down | KeyCode::Char('j') => *at = (*at + 1).min(last),
             KeyCode::Home => *at = 0,
@@ -905,7 +921,7 @@ impl App {
                     self.scroll = 0;
                     self.follow = true;
                 }
-                self.disp_pick = None;
+                self.close_overlay(OverlayKind::DispPick);
             }
             _ => {}
         }
@@ -915,10 +931,10 @@ impl App {
     /// and keeps the search, esc clears it and closes.
     pub(super) fn disp_search_key(&mut self, k: KeyEvent) {
         match k.code {
-            KeyCode::Enter => self.disp_search_open = false,
+            KeyCode::Enter => self.close_overlay(OverlayKind::DispSearch),
             KeyCode::Esc => {
                 self.disp_search.clear();
-                self.disp_search_open = false;
+                self.close_overlay(OverlayKind::DispSearch);
             }
             KeyCode::Backspace => {
                 self.disp_search.pop();
@@ -931,7 +947,7 @@ impl App {
     }
 
     pub(super) fn draw_disp_pick(&self, f: &mut Frame, area: Rect) {
-        let Some((choices, at)) = self.disp_pick.as_ref() else { return };
+        let Some((choices, at)) = self.disp_pick() else { return };
         let w = area.width.saturating_sub(8).min(50);
         let h = (choices.len() as u16 + 2).min(area.height.saturating_sub(2));
         let r = popup_rect(area, w, h, area.y + area.height.saturating_sub(h) / 2);
@@ -958,8 +974,7 @@ impl App {
     pub(super) fn draw_dispatcher(&mut self, f: &mut Frame, area: Rect) {
         let now = crate::phase::now();
         let dot = self.disp_dot();
-        let st = dispatch_events::read_status();
-        let mut lines: Vec<Line> = dispatch_events::header(st.as_ref(), dot != Dot::Stopped, &dispatch_events::read_gh(), now)
+        let mut lines: Vec<Line> = dispatch_events::header(self.io.disp.status.as_ref(), dot != Dot::Stopped, &self.io.disp.gh, now)
             .into_iter()
             .map(|l| Line::styled(l, Style::new().fg(Color::Cyan)))
             .collect();
@@ -967,7 +982,7 @@ impl App {
             lines.push(Line::styled("runs an older build than the installed tf: use the restart button", Style::new().fg(Color::Yellow)));
         }
         lines.push(Line::raw(""));
-        let ev = dispatch_events::filter_events(dispatch_events::tail(300), &self.disp_filter, self.sel.as_deref());
+        let ev = dispatch_events::filter_events(self.io.disp.events.clone(), &self.disp_filter, self.sel.as_deref());
         let q = self.disp_search.clone();
         let ev: Vec<_> = if q.is_empty() { ev } else { ev.into_iter().filter(|e| dispatch_events::matches(e, &q)).collect() };
         if ev.is_empty() {
@@ -1033,13 +1048,16 @@ impl App {
             self.scroll = max_scroll(lines.len(), h, true) as u16;
         }
         self.wrap_cont = cont;
-        let mut title = format!(" dispatcher · {} · filter: {} ", dispatch_events::dot_label(dot), self.disp_filter.label(self.sel.as_deref()));
+        let mut title =
+            format!(" dispatcher · {} · filter: {} ", dispatch_events::dot_label(dot), self.disp_filter.label(self.sel.as_deref()));
         if !q.is_empty() {
             title = format!("{}· search: {q} ", title);
         }
         let mut block = Block::bordered().border_type(BorderType::Rounded).title(title);
-        if self.disp_search_open {
-            block = block.title_bottom(Line::from(vec![Span::raw(format!(" /{q}")), Span::styled("▏", Style::new().fg(Color::Yellow)), Span::raw(" ")]).bold());
+        if self.has_overlay(OverlayKind::DispSearch) {
+            block = block.title_bottom(
+                Line::from(vec![Span::raw(format!(" /{q}")), Span::styled("▏", Style::new().fg(Color::Yellow)), Span::raw(" ")]).bold(),
+            );
         }
         self.card_area = block.inner(area);
         let p = Paragraph::new(lines).block(block).scroll((self.scroll, 0));
@@ -1166,7 +1184,11 @@ pub(super) fn key_bytes(k: &KeyEvent, app_cursor: bool) -> Vec<u8> {
         }
     };
     let tilde = |n: u8| -> Vec<u8> {
-        if modp > 1 { format!("\x1b[{n};{modp}~").into_bytes() } else { format!("\x1b[{n}~").into_bytes() }
+        if modp > 1 {
+            format!("\x1b[{n};{modp}~").into_bytes()
+        } else {
+            format!("\x1b[{n}~").into_bytes()
+        }
     };
     let mut out = match k.code {
         KeyCode::Char(c) if ctrl => match c.to_ascii_lowercase() {
@@ -1218,7 +1240,6 @@ pub(super) fn key_bytes(k: &KeyEvent, app_cursor: bool) -> Vec<u8> {
     out
 }
 
-
 /// Builds the account question. `limited` holds limited accounts with their reset time. A new
 /// session preselects the strategy's pick; moving main preselects the first free account after the first.
 pub(super) fn account_pick(
@@ -1232,9 +1253,12 @@ pub(super) fn account_pick(
     let labels = accs
         .iter()
         .enumerate()
-        .map(|(i, a)| match limited.get(&i) {
-            Some(u) => format!("{} (limited until {})", a.name, crate::limit::clock(*u)),
-            None => a.name.clone(),
+        .map(|(i, a)| {
+            let name = if a.is_token() { format!("{} (token)", a.name) } else { a.name.clone() };
+            match limited.get(&i) {
+                Some(u) => format!("{name} (limited until {})", crate::limit::clock(*u)),
+                None => name,
+            }
         })
         .collect();
     let sel = match target {
@@ -1258,7 +1282,11 @@ impl App {
         if self.accounts.0.len() <= 1 {
             return false;
         }
-        let rr = if matches!(target, AcctTarget::NewSession(..)) && self.accounts.1 == crate::accounts::Strategy::Even { crate::accounts::next_rr() } else { 0 };
+        let rr = if matches!(target, AcctTarget::NewSession(..)) && self.accounts.1 == crate::accounts::Strategy::Even {
+            crate::accounts::next_rr()
+        } else {
+            0
+        };
         let pick = account_pick(target.clone(), &self.accounts.0, self.accounts.1, &self.limited_accounts(), rr);
         let prompt = match target {
             AcctTarget::NewSession(ref n, _) => format!("New session '{n}': which account? (up/down, enter; esc cancels)"),
@@ -1294,7 +1322,10 @@ impl App {
         let Some(a) = self.accounts.0.iter().find(|a| a.name == acct).cloned() else { return };
         let id = session::claude_id(&project, session::MAIN).unwrap_or_default();
         if !id.is_empty() && !crate::accounts::session_visible(&a, &id) {
-            return self.flash(format!("main's conversation is not visible to {acct}: share <config_dir>/projects between accounts (tf help accounts)"), true);
+            return self.flash(
+                format!("main's conversation is not visible to {acct}: share <config_dir>/projects between accounts (tf help accounts)"),
+                true,
+            );
         }
         let first = self.accounts.0.first().is_some_and(|f| f.name == acct);
         if let Err(e) = session::set_account(&project, session::MAIN, (!first).then_some(acct)) {

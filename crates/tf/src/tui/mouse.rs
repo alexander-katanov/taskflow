@@ -4,39 +4,52 @@ impl App {
     /// Click a project to switch to it (the main session, if shown, follows), click a task to open
     /// its card, click a BACKLOG / CLOSED header to fold it. The wheel scrolls the list or the card.
     pub(super) fn on_mouse(&mut self, m: MouseEvent) {
-        if self.help.is_some() || self.update_info {
-            return;
-        }
-        if self.form.is_some() {
-            if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.form_click(m.column, m.row);
+        self.on_mouse_inner(m);
+        self.load_view();
+    }
+
+    fn on_mouse_inner(&mut self, m: MouseEvent) {
+        // the top overlay takes the mouse; with none open it goes to the view
+        match self.top_kind() {
+            Some(OverlayKind::Form) => {
+                if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.form_click(m.column, m.row);
+                }
+                return;
             }
-            return;
-        }
-        if self.tools.is_none() && self.input.is_none() && self.settings.is_some() {
-            if m.kind == MouseEventKind::Down(MouseButton::Left) {
-                self.settings_click(m.column, m.row);
+            Some(OverlayKind::Settings) => {
+                if m.kind == MouseEventKind::Down(MouseButton::Left) {
+                    self.settings_click(m.column, m.row);
+                }
+                return;
             }
-            return;
-        }
-        if self.picker.is_some() || self.disp_pick.is_some() || self.input.is_some() || self.settings.is_some() {
-            return;
+            Some(OverlayKind::DispSearch) | None => {}
+            Some(_) => return,
         }
         let ba = self.banner_area;
-        if m.kind == MouseEventKind::Down(MouseButton::Left) && ba.height > 0 && m.row == ba.y && m.column >= ba.x && m.column < ba.right() {
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && ba.height > 0 && m.row == ba.y && m.column >= ba.x && m.column < ba.right()
+        {
             self.ask_restart_tf();
             return;
         }
         let ua = self.update_area;
-        if m.kind == MouseEventKind::Down(MouseButton::Left) && ua.height > 0 && m.row == ua.y && m.column >= ua.x && m.column < ua.right() {
-            self.update_info = true;
+        if m.kind == MouseEventKind::Down(MouseButton::Left) && ua.height > 0 && m.row == ua.y && m.column >= ua.x && m.column < ua.right()
+        {
+            self.push_overlay(Overlay::UpdateInfo);
+            return;
+        }
+        if self.border_mouse(&m) {
             return;
         }
         let sp = self.spaces_area;
         if matches!(m.kind, MouseEventKind::Down(_)) {
             self.clear_sess_sel();
         }
-        if m.kind == MouseEventKind::Down(MouseButton::Left) && m.row == sp.y && m.column + 18 >= sp.x + sp.width && m.column < sp.x + sp.width {
+        if m.kind == MouseEventKind::Down(MouseButton::Left)
+            && m.row == sp.y
+            && m.column + 18 >= sp.x + sp.width
+            && m.column < sp.x + sp.width
+        {
             self.toggle_dispatcher();
             return;
         }
@@ -296,7 +309,8 @@ impl App {
     }
 
     pub(super) fn on_paste(&mut self, text: &str) {
-        if self.view == View::Session && self.input.is_none() {
+        let top = self.top_kind();
+        if self.view == View::Session && matches!(top, None | Some(OverlayKind::DispSearch)) {
             self.screen.set_scrollback(0);
             let bracketed = self.screen.screen().bracketed_paste();
             if let Some(a) = self.sess.as_mut() {
@@ -310,13 +324,13 @@ impl App {
                 }
                 a.input(&b);
             }
-        } else if let Some(f) = self.form.as_mut() {
+        } else if let (Some(OverlayKind::Form), Some(f)) = (top, self.form_mut()) {
             match f.text.as_mut() {
                 Some((_, i)) => i.insert(&text.replace('\n', " ")),
                 None if f.tab == 1 => f.desc.insert(text),
                 None => {}
             }
-        } else if let Some(inp) = self.input.as_mut() {
+        } else if let (Some(OverlayKind::Input), Some(inp)) = (top, self.input_mut()) {
             inp.insert(text);
         }
     }

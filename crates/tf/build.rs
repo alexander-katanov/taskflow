@@ -68,15 +68,11 @@ fn main() {
 
     // Rebuild when sources change (for --dirty) or when HEAD / tags move.
     println!("cargo:rerun-if-changed=src");
-    if let (Some(git_dir), Some(common)) = (
-        git(&["rev-parse", "--absolute-git-dir"]),
-        git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-    ) {
-        let mut watch = vec![
-            Path::new(&git_dir).join("HEAD"),
-            Path::new(&common).join("packed-refs"),
-            Path::new(&common).join("refs/tags"),
-        ];
+    if let (Some(git_dir), Some(common)) =
+        (git(&["rev-parse", "--absolute-git-dir"]), git(&["rev-parse", "--path-format=absolute", "--git-common-dir"]))
+    {
+        let mut watch =
+            vec![Path::new(&git_dir).join("HEAD"), Path::new(&common).join("packed-refs"), Path::new(&common).join("refs/tags")];
         if let Some(r) = git(&["symbolic-ref", "-q", "HEAD"]) {
             watch.push(Path::new(&common).join(r));
         }
@@ -117,10 +113,7 @@ mod tests {
 
     #[test]
     fn dirty() {
-        assert_eq!(
-            format_local("0.0.2", Some("abc1234"), true, Some(0)),
-            "0.0.2 (local build, abc1234, uncommitted changes)"
-        );
+        assert_eq!(format_local("0.0.2", Some("abc1234"), true, Some(0)), "0.0.2 (local build, abc1234, uncommitted changes)");
     }
 
     #[test]

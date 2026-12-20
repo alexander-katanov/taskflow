@@ -5,6 +5,17 @@ use tf_core::model::{self, SUB_STATUSES, TASK_STATUSES};
 use tf_core::store::{normalize_id, now_short};
 use tf_core::{Card, Tracker};
 
+/// A status change made by tf itself (dispatcher, lead run): checked against the one table in core.
+/// A move the table does not allow is a bug: it is not applied (and trips a debug assert).
+pub fn set_status_auto(c: &mut tf_core::Card, to: &str) {
+    let from = c.status();
+    let ok = from == to || model::auto_transition_ok(&from, to);
+    debug_assert!(ok, "{}: {from} -> {to} is not an allowed automatic move", c.id());
+    if ok {
+        c.front.set_raw("status", to);
+    }
+}
+
 pub fn hist(c: &mut Card, who: &str, text: &str) {
     c.append("History", &format!("- {} {who}: {text}", now_short()));
 }
@@ -96,7 +107,10 @@ pub fn mv(t: &mut Tracker, id: &str, target: &str, who: &str, note: Option<&str>
         "done" | "failed" if from == "review" => {
             let r = accept(t, &nid, who)?;
             if !r.ends_with(model::label(&to)) {
-                bail!("{nid}: the outcome says {}; {to} does not match (tf accept {nid} follows the outcome)", r.rsplit("→ ").next().unwrap_or("?"));
+                bail!(
+                    "{nid}: the outcome says {}; {to} does not match (tf accept {nid} follows the outcome)",
+                    r.rsplit("→ ").next().unwrap_or("?")
+                );
             }
             Ok(r)
         }
@@ -426,7 +440,10 @@ pub struct KnownSession {
 #[derive(Debug, PartialEq)]
 pub enum Author {
     /// a tf session (running or not): open it
-    Session { project: String, name: String },
+    Session {
+        project: String,
+        name: String,
+    },
     /// not a tf session, but claude can resume this conversation
     Resume(String),
     /// shell / tui: nothing to open
@@ -471,11 +488,8 @@ fn label_of(v: &str) -> String {
 
 /// Why a project can't be removed right now: a task In Progress or a live lead. None = free to go.
 pub fn remove_blocker(t: &Tracker) -> Option<String> {
-    let busy: Vec<String> = t
-        .tasks()
-        .filter(|c| c.status() == "in_progress" || crate::run::running_lead(t, &c.id()).is_some())
-        .map(|c| c.id())
-        .collect();
+    let busy: Vec<String> =
+        t.tasks().filter(|c| c.status() == "in_progress" || crate::run::running_lead(t, &c.id()).is_some()).map(|c| c.id()).collect();
     (!busy.is_empty()).then(|| format!("project {} has work in progress ({}): pause or finish it first", t.project.name, busy.join(", ")))
 }
 
@@ -580,7 +594,10 @@ mod author_tests {
 
     #[test]
     fn line() {
-        assert_eq!(super::label_of("p/s · claude 450f8b00-1 · via T-1").replacen("created by", "by", 1), "by p/s (claude 450f8b00) via T-1");
+        assert_eq!(
+            super::label_of("p/s · claude 450f8b00-1 · via T-1").replacen("created by", "by", 1),
+            "by p/s (claude 450f8b00) via T-1"
+        );
     }
 }
 
@@ -589,7 +606,10 @@ mod label_tests {
     #[test]
     fn keeps_via() {
         assert_eq!(super::label_of("p/s1 · claude aaa · via T-1"), "created by p/s1 (claude aaa) via T-1");
-        assert_eq!(super::label_of("p/s1 · claude 450f8b00-1111-2222-3333-444455556666 · via T-1"), "created by p/s1 (claude 450f8b00) via T-1");
+        assert_eq!(
+            super::label_of("p/s1 · claude 450f8b00-1111-2222-3333-444455556666 · via T-1"),
+            "created by p/s1 (claude 450f8b00) via T-1"
+        );
         assert_eq!(super::label_of("p/s1 · claude 450f8b00-1111"), "created by p/s1 (claude 450f8b00)");
         assert_eq!(super::label_of("p/shell (ttys001)"), "created by p/shell (ttys001)");
     }
@@ -606,7 +626,8 @@ mod reopen_tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tasks")).unwrap();
         fs::write(dir.join("tasks/T-1.md"), format!("---\nid: T-1\ntitle: \"t\"\nstatus: {status}\noutcome: {outcome}\ndelivered: pr\n---\n\n## Summary\nkeep me\n\n## History\n")).unwrap();
-        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"u\"\nstatus: in_progress\nblocked_by: [T-1]\n---\n\n## History\n").unwrap();
+        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"u\"\nstatus: in_progress\nblocked_by: [T-1]\n---\n\n## History\n")
+            .unwrap();
         let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
         let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
         Tracker::load(project).unwrap()
@@ -642,8 +663,15 @@ mod reopen_tests {
     #[test]
     fn close_cancels_subtasks_and_flags_dependents() {
         let t = tracker("cl", "todo", "");
-        fs::write(t.project.dir.join("tasks/T-1.1.md"), "---\nid: T-1.1\ntitle: \"s\"\nstatus: todo\nparent: T-1\n---\n\n## History\n").unwrap();
-        let mut t = Tracker::load(tf_core::store::Project { name: "x".into(), dir: t.project.dir.clone(), path: None, card: t.project.card.clone() }).unwrap();
+        fs::write(t.project.dir.join("tasks/T-1.1.md"), "---\nid: T-1.1\ntitle: \"s\"\nstatus: todo\nparent: T-1\n---\n\n## History\n")
+            .unwrap();
+        let mut t = Tracker::load(tf_core::store::Project {
+            name: "x".into(),
+            dir: t.project.dir.clone(),
+            path: None,
+            card: t.project.card.clone(),
+        })
+        .unwrap();
         let m = close(&mut t, "T-1", Some("not needed"), "you").unwrap();
         assert!(m.contains("T-1.1") && m.contains("T-2"), "{m}");
         let c = t.get("T-1").unwrap();
@@ -891,9 +919,22 @@ pub fn edit_task(t: &mut Tracker, id: &str, e: &TaskEdit, who: &str) -> Result<S
         bail!("{id}: only tasks can be edited, not subtasks");
     }
     // the lead itself may record the base it found in the description while it runs
-    let only_base_by_lead = who == "lead" && e.base.is_some() && e.title.is_none() && e.desc.is_none() && e.model.is_none() && e.effort.is_none() && e.browser.is_none() && e.repos.is_none();
+    let only_base_by_lead = who == "lead"
+        && e.base.is_some()
+        && e.title.is_none()
+        && e.desc.is_none()
+        && e.model.is_none()
+        && e.effort.is_none()
+        && e.browser.is_none()
+        && e.repos.is_none();
     // metadata that cannot conflict with what a lead writes: title only
-    let only_title = e.title.is_some() && e.desc.is_none() && e.model.is_none() && e.effort.is_none() && e.base.is_none() && e.browser.is_none() && e.repos.is_none();
+    let only_title = e.title.is_some()
+        && e.desc.is_none()
+        && e.model.is_none()
+        && e.effort.is_none()
+        && e.base.is_none()
+        && e.browser.is_none()
+        && e.repos.is_none();
     if let Some(pid) = crate::run::running_lead(t, &id).filter(|_| !only_base_by_lead && !only_title) {
         bail!("{id}: a lead is running (pid {pid}); only the title can be edited meanwhile (wait for it to stop for the rest)");
     }
@@ -1091,7 +1132,14 @@ mod edit_tests {
     #[test]
     fn new_card_records_the_filing_session() {
         let mut t = tracker("createdby", "backlog");
-        let id = t.create(tf_core::store::NewTask { title: "n".into(), author: "main(portability)".into(), created_by: "x/portability · claude 3f2a9c1de5".into(), ..Default::default() }).unwrap();
+        let id = t
+            .create(tf_core::store::NewTask {
+                title: "n".into(),
+                author: "main(portability)".into(),
+                created_by: "x/portability · claude 3f2a9c1de5".into(),
+                ..Default::default()
+            })
+            .unwrap();
         let c = t.get(&id).unwrap();
         assert_eq!(c.front.get("created_by").as_deref(), Some("x/portability · claude 3f2a9c1de5"));
         assert!(c.section("History").unwrap().contains("main(portability): created"));
@@ -1110,7 +1158,9 @@ mod edit_tests {
         edit_task(&mut t, "T-1", &TaskEdit { repos: Some(vec![]), ..Default::default() }, "you").unwrap();
         assert!(reload(&t).get("T-1").unwrap().front.get_list("repos").is_empty());
         // tf new --repos
-        let id = t.create(tf_core::store::NewTask { title: "x".into(), repos: vec!["a".into()], author: "you".into(), ..Default::default() }).unwrap();
+        let id = t
+            .create(tf_core::store::NewTask { title: "x".into(), repos: vec!["a".into()], author: "you".into(), ..Default::default() })
+            .unwrap();
         assert_eq!(reload(&t).get(&id).unwrap().front.get_list("repos"), vec!["a"]);
         let mut t = tracker("repos2", "in_progress");
         assert!(edit_task(&mut t, "T-1", &e, "you").is_err());
@@ -1122,10 +1172,12 @@ mod edit_tests {
         assert!(edit_task(&mut t, "T-1", &TaskEdit { model: Some("gpt".into()), ..Default::default() }, "you").is_err());
         assert!(edit_task(&mut t, "T-1", &TaskEdit { effort: Some("huge".into()), ..Default::default() }, "you").is_err());
         assert!(edit_task(&mut t, "T-1", &TaskEdit { title: Some("  ".into()), ..Default::default() }, "you").is_err());
-        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you").unwrap();
+        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you")
+            .unwrap();
         // the same model is not a change, but it pins it (auto model selection leaves it alone)
         assert!(r.contains("model sonnet pinned"));
-        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you").unwrap();
+        let r = edit_task(&mut t, "T-1", &TaskEdit { desc: Some("old".into()), model: Some("sonnet".into()), ..Default::default() }, "you")
+            .unwrap();
         assert!(r.contains("nothing changed"));
     }
 
@@ -1187,8 +1239,13 @@ mod archive_tests {
         let dir = std::env::temp_dir().join(format!("tf-archive-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("tasks")).unwrap();
-        fs::write(dir.join("tasks/T-1.md"), "---\nid: T-1\ntitle: \"old\"\nstatus: done\noutcome: success\n---\n\n## History\n- 01-05 10:00 you: Review → Done: accepted\n").unwrap();
-        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"blocked\"\nstatus: todo\nblocked_by: [T-1]\n---\n\n## History\n").unwrap();
+        fs::write(
+            dir.join("tasks/T-1.md"),
+            "---\nid: T-1\ntitle: \"old\"\nstatus: done\noutcome: success\n---\n\n## History\n- 01-05 10:00 you: Review → Done: accepted\n",
+        )
+        .unwrap();
+        fs::write(dir.join("tasks/T-2.md"), "---\nid: T-2\ntitle: \"blocked\"\nstatus: todo\nblocked_by: [T-1]\n---\n\n## History\n")
+            .unwrap();
         let pc = Card::parse(PathBuf::from("PROJECT.md"), "---\nname: x\n---\n").unwrap();
         let project = tf_core::store::Project { name: "x".into(), dir, path: None, card: pc };
         Tracker::load(project).unwrap()
@@ -1203,7 +1260,7 @@ mod archive_tests {
         assert_eq!(t.archived().count(), 1);
         // still known: blockers count as done, ids are not reused, the file is on disk and reloads archived
         assert!(t.open_blockers(t.get("T-2").unwrap()).is_empty());
-        assert_eq!(t.get("T-1").unwrap().section("History").unwrap().lines().last().unwrap().ends_with("tf: archived"), true);
+        assert!(t.get("T-1").unwrap().section("History").unwrap().lines().last().unwrap().ends_with("tf: archived"));
         let t2 = Tracker::load(t.project.clone()).unwrap();
         assert_eq!(t2.archived().count(), 1);
         unarchive(&mut t, "T-1", "you").unwrap();

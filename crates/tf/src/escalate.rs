@@ -163,7 +163,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("tf-esc-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("tasks")).unwrap();
-        std::fs::write(dir.join("tasks/T-1.md"), format!("---\nid: T-1\ntitle: \"t\"\nstatus: review\noutcome: success\n{card}---\n\n## Questions\n\n## History\n")).unwrap();
+        std::fs::write(
+            dir.join("tasks/T-1.md"),
+            format!("---\nid: T-1\ntitle: \"t\"\nstatus: review\noutcome: success\n{card}---\n\n## Questions\n\n## History\n"),
+        )
+        .unwrap();
         let pc = Card::parse(PathBuf::from("PROJECT.md"), &format!("---\nname: x\n{project}---\n")).unwrap();
         Tracker::load(tf_core::store::Project { name: "x".into(), dir, path: None, card: pc }).unwrap()
     }
@@ -178,10 +182,15 @@ mod tests {
     }
     #[test]
     fn reject_skips_unavailable_and_keeps_floor() {
-        let mut t = tracker("skip", "lead_model: sonnet\nlead_effort: high\n", "escalate: sonnet:low, sonnet:high, opus:medium\nmodels_unavailable: opus\n");
+        let mut t = tracker(
+            "skip",
+            "lead_model: sonnet\nlead_effort: high\n",
+            "escalate: sonnet:low, sonnet:high, opus:medium\nmodels_unavailable: opus\n",
+        );
         ops::reject(&mut t, "T-1", "fix", "you").unwrap();
         assert_eq!(t.get("T-1").unwrap().front.get("lead_model").as_deref(), Some("sonnet"), "no step above");
-        let mut t = tracker("floor", "lead_model: fable\nlead_effort: high\nlead_model_pinned: yes\n", "escalate: sonnet:low, opus:medium\n");
+        let mut t =
+            tracker("floor", "lead_model: fable\nlead_effort: high\nlead_model_pinned: yes\n", "escalate: sonnet:low, opus:medium\n");
         ops::reject(&mut t, "T-1", "fix", "you").unwrap();
         let c = t.get("T-1").unwrap();
         assert_eq!(c.front.get("lead_model").as_deref(), Some("fable"));
@@ -189,7 +198,11 @@ mod tests {
     }
     #[test]
     fn too_many_rounds_needs_human() {
-        let mut t = tracker("max", "lead_model: sonnet\nlead_effort: low\n", "escalate: sonnet:low, sonnet:high, opus:medium\nescalate_max_rounds: 2\n");
+        let mut t = tracker(
+            "max",
+            "lead_model: sonnet\nlead_effort: low\n",
+            "escalate: sonnet:low, sonnet:high, opus:medium\nescalate_max_rounds: 2\n",
+        );
         for _ in 0..2 {
             ops::reject(&mut t, "T-1", "fix", "you").unwrap();
             t.get_mut("T-1").unwrap().front.set_raw("status", "review");

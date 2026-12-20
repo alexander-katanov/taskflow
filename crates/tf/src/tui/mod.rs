@@ -6,20 +6,24 @@
 //! or the CLI show up on their own.
 
 mod card;
+mod data;
 mod draw;
 mod form;
 mod input;
 mod keymap;
 mod keys;
+mod layout;
 mod mouse;
+mod overlay;
 mod picker;
 mod sessions;
 mod settings;
-mod toolsui;
 #[cfg(test)]
 mod tests;
+mod toolsui;
 
-use self::{card::*, draw::*, form::*, input::*, picker::*, sessions::*, toolsui::*};
+use self::{card::*, data::*, draw::*, form::*, input::*, layout::*, overlay::*, picker::*, sessions::*, toolsui::*};
+use crate::adapters::{Procs, RealProcs};
 use crate::dispatch_events::{self, DispAction, Dot};
 use crate::session::{self, Attached};
 use crate::{blockers_str, daemon, impediment_reason, last_question, ops, run};
@@ -32,7 +36,7 @@ use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Para
 use ratatui::{DefaultTerminal, Frame};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use tf_core::model::{self, ATTENTION};
 use tf_core::store::{self, progress};
@@ -208,6 +212,11 @@ struct PickState {
     sel: Option<usize>,
 }
 
+/// Cached run log: file, size when read, entries.
+type LogCache = (std::path::PathBuf, u64, Vec<(String, String, String)>);
+/// Mouse selection in the session pane: start, end, scrollback offset.
+type SessSel = ((u16, u16), (u16, u16), usize);
+
 struct App {
     spaces: Vec<Space>,
     cur: usize,
@@ -224,14 +233,8 @@ struct App {
     /// which events the dispatcher view shows (key f); saved in tui-dispfilter
     disp_filter: dispatch_events::LogFilter,
     /// the filter list opened by f in the dispatcher view: the choices and the cursor
-    disp_pick: Option<(Vec<dispatch_events::LogFilter>, usize)>,
     /// the search of the dispatcher view (key /): the query, kept while it is applied; not saved
     disp_search: String,
-    /// the search input at the bottom of the dispatcher pane is open
-    disp_search_open: bool,
-    input: Option<Input>,
-    /// the task form (E / n)
-    form: Option<Form>,
     msg: Option<(String, bool, Instant)>,
     /// attention keys you have opened (persisted)
     seen: HashSet<String>,
@@ -252,7 +255,6 @@ struct App {
     /// a newer release to tell about (not dismissed), its banner row, and the info page
     update: Option<crate::update::Release>,
     update_area: Rect,
-    update_info: bool,
     children: Vec<Child>,
     last_refresh: Instant,
     /// the screen was written to outside ratatui: clear it before the next draw
@@ -261,11 +263,11 @@ struct App {
     pane_lines: usize,
     pane_height: u16,
     /// parsed log: (path, file size) → entries
-    log_cache: Option<(std::path::PathBuf, u64, Vec<(String, String, String)>)>,
+    log_cache: Option<LogCache>,
+    /// what the draw code shows from disk / other processes, loaded by refresh() and load_view()
+    io: Loaded,
     /// sounds played (for tests)
     beeps: usize,
-    /// folder picker for a new project
-    picker: Option<Picker>,
     /// attached main session and its screen
     sess: Option<Attached>,
     screen: vt100::Parser,
@@ -277,16 +279,21 @@ struct App {
     /// first visible project in the spaces panel
     spaces_off: usize,
     tasks_area: Rect,
-    /// project settings overlay: the selected row
-    settings: Option<usize>,
+    /// the area holding the left column and the right pane at the last draw
+    main_area: Rect,
+    /// user-set pane sizes (None: automatic); saved in tui-layout
+    sizes: PaneSizes,
+    /// the border being dragged, and the last press on a border (for the double click)
+    drag_border: Option<Border>,
+    last_border_click: Option<(Border, Instant)>,
+    /// where the sizes are saved (None: not saved, in tests)
+    layout_path: Option<std::path::PathBuf>,
     /// settings tab: 0 General, 1 Auto model
     settings_tab: usize,
     /// Auto model tab cursor: (risk row, column)
     auto_sel: (usize, usize),
     /// where the overlay was drawn (for tab clicks)
     settings_rect: std::cell::Cell<Rect>,
-    /// tools screen (t in settings): on top of the settings overlay
-    tools: Option<ToolsView>,
     /// sessions running in tf server
     live: Vec<session::LiveSession>,
     /// terminals running in tf server (names without the prefix)
@@ -306,14 +313,14 @@ struct App {
     mouse_on: bool,
     /// card text selection: drag start and current cell (screen coordinates), inside `card_area`
     card_sel: Option<((u16, u16), (u16, u16))>,
-/// the session selection: (col,row) from/to inside sess_area, and the history offset it was made at
-sess_sel: Option<((u16, u16), (u16, u16), usize)>,
-/// text of the finished session selection (for Cmd+C)
-sess_sel_text: String,
+    /// the session selection: (col,row) from/to inside sess_area, and the history offset it was made at
+    sess_sel: Option<SessSel>,
+    /// text of the finished session selection (for Cmd+C)
+    sess_sel_text: String,
     /// the card pane's text area at the last draw
     card_area: Rect,
-    /// the `?` page: scroll offset while open
-    help: Option<u16>,
+    /// open popups, bottom → top; keys and mouse go to the last one
+    overlays: Vec<Overlay>,
     /// the largest scroll of the `?` page at the last draw
     help_max: std::cell::Cell<u16>,
     /// the author line of the card shown (a link), when in view
@@ -344,7 +351,13 @@ fn leads_label(running: usize, p: &Project) -> String {
 /// One row of the spaces list, `w` columns wide: marker, name, running leads (`w:N` / `w:N/M`), the
 /// ◉ live-session mark, and the waiting-for-you count at the right edge.
 fn space_line(s: &Space, cur: bool, live: bool, w: usize) -> Line<'static> {
-    let dot = if s.unseen > 0 { "● " } else if cur { "› " } else { "  " };
+    let dot = if s.unseen > 0 {
+        "● "
+    } else if cur {
+        "› "
+    } else {
+        "  "
+    };
     let live = if live { " ◉" } else { "" };
     let count = if s.waiting > 0 { s.waiting.to_string() } else { String::new() };
     let leads = format!(" {}", leads_label(s.running, &s.project));
@@ -376,7 +389,9 @@ fn copy_to_clipboard(text: &str) {
     if text.is_empty() {
         return;
     }
-    if let Ok(mut ch) = Command::new("pbcopy").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+    if let Ok(mut ch) = RealProcs.spawn_with("pbcopy".as_ref(), &mut |c| {
+        c.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null());
+    }) {
         if let Some(mut si) = ch.stdin.take() {
             let _ = si.write_all(text.as_bytes());
         }
@@ -439,10 +454,8 @@ fn attention_key(p: &Project, c: &Card) -> Option<String> {
     if !ATTENTION.contains(&st.as_str()) && !delivery_failed {
         return None;
     }
-    let mark = c
-        .section("History")
-        .and_then(|h| h.lines().rev().find(|l| l.contains(" → ")).map(|l| l.trim().to_string()))
-        .unwrap_or_default();
+    let mark =
+        c.section("History").and_then(|h| h.lines().rev().find(|l| l.contains(" → ")).map(|l| l.trim().to_string())).unwrap_or_default();
     let st = if delivery_failed { "delivery_failed".to_string() } else { st };
     Some(format!("{}\t{}\t{st}\t{mark}", p.name, c.id()))
 }
@@ -451,15 +464,17 @@ fn seen_path() -> std::path::PathBuf {
     store::home().join("tui-seen")
 }
 
+fn layout_path() -> std::path::PathBuf {
+    store::home().join("tui-layout")
+}
+
 fn filter_path() -> std::path::PathBuf {
     store::home().join("tui-dispfilter")
 }
 
 impl App {
     fn new(project: Option<&str>) -> Result<App> {
-        let seen = fs::read_to_string(seen_path())
-            .map(|s| s.lines().map(String::from).collect())
-            .unwrap_or_default();
+        let seen = fs::read_to_string(seen_path()).map(|s| s.lines().map(String::from).collect()).unwrap_or_default();
         let mut app = App {
             spaces: vec![],
             cur: 0,
@@ -476,11 +491,7 @@ impl App {
                 let seen: Vec<String> = dispatch_events::tail(300).into_iter().filter_map(|e| e.project).collect();
                 dispatch_events::LogFilter::from_name(&fs::read_to_string(filter_path()).unwrap_or_default(), &seen)
             },
-            disp_pick: None,
             disp_search: String::new(),
-            disp_search_open: false,
-            input: None,
-            form: None,
             msg: None,
             seen,
             known: HashSet::new(),
@@ -492,7 +503,6 @@ impl App {
             banner_area: Rect::default(),
             update: None,
             update_area: Rect::default(),
-            update_info: false,
             children: vec![],
             last_refresh: Instant::now(),
             pr_events_ts: crate::phase::now(),
@@ -500,8 +510,8 @@ impl App {
             pane_lines: 0,
             pane_height: 0,
             log_cache: None,
+            io: Loaded::default(),
             beeps: 0,
-            picker: None,
             sess: None,
             screen: vt100::Parser::new(24, 80, session::SCROLLBACK),
             sess_area: Rect::default(),
@@ -509,11 +519,14 @@ impl App {
             spaces_area: Rect::default(),
             spaces_off: 0,
             tasks_area: Rect::default(),
-            settings: None,
+            main_area: Rect::default(),
+            sizes: PaneSizes::load(&layout_path()),
+            drag_border: None,
+            last_border_click: None,
+            layout_path: Some(layout_path()),
             settings_tab: 0,
             auto_sel: (0, 0),
             settings_rect: Default::default(),
-            tools: None,
             live: vec![],
             live_terms: vec![],
             accounts: crate::accounts::load(),
@@ -524,10 +537,10 @@ impl App {
             quit: false,
             mouse_on: false,
             card_sel: None,
-sess_sel: None,
-sess_sel_text: String::new(),
+            sess_sel: None,
+            sess_sel_text: String::new(),
             card_area: Rect::default(),
-            help: None,
+            overlays: Vec::new(),
             help_max: Default::default(),
             author_rect: None,
             card_sel_ctx: (View::Card, None, 0, Rect::default()),
@@ -537,9 +550,7 @@ sess_sel_text: String::new(),
             copy_pending: false,
         };
         app.refresh();
-        let want = project
-            .map(String::from)
-            .or_else(|| tf_core::find_project(None).ok().map(|p| p.name));
+        let want = project.map(String::from).or_else(|| tf_core::find_project(None).ok().map(|p| p.name));
         if let Some(w) = want {
             if let Some(i) = app.spaces.iter().position(|s| s.project.name == w) {
                 app.switch_project(i);
@@ -574,7 +585,7 @@ sess_sel_text: String::new(),
             self.skipped_busy.clear();
         }
         self.update = crate::update::to_show();
-        if self.update.is_none() && !self.update_info {
+        if self.update.is_none() && !self.has_overlay(OverlayKind::UpdateInfo) {
             crate::update::spawn_check();
         }
         self.refresh_live();
@@ -609,15 +620,15 @@ sess_sel_text: String::new(),
         // forget opened keys that are no longer waiting, so the file stays small
         self.seen.retain(|k| now_keys.contains(k));
         self.known = now_keys;
-        self.cur = cur_name
-            .and_then(|n| spaces.iter().position(|s| s.project.name == n))
-            .unwrap_or(0);
+        self.cur = cur_name.and_then(|n| spaces.iter().position(|s| s.project.name == n)).unwrap_or(0);
         self.spaces = spaces;
         if cur_tracker.is_none() {
             cur_tracker = self.spaces.get(self.cur).and_then(|s| Tracker::load(s.project.clone()).ok());
         }
         self.tracker = cur_tracker;
         self.build_rows();
+        self.load_usage();
+        self.load_view();
     }
 
     /// A PR the watcher saw approved: one flash.
@@ -639,7 +650,9 @@ sess_sel_text: String::new(),
             return;
         }
         if std::path::Path::new(SOUND).exists() {
-            if let Ok(c) = Command::new("afplay").arg(SOUND).stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            if let Ok(c) = RealProcs.spawn_with("afplay".as_ref(), &mut |c| {
+                c.arg(SOUND).stdout(Stdio::null()).stderr(Stdio::null());
+            }) {
                 self.children.push(c);
                 return;
             }
@@ -710,6 +723,7 @@ sess_sel_text: String::new(),
             None => self.rows.iter().position(|r| matches!(r, Row::Task(i) if Some(i) == self.sel.as_ref())),
         };
         self.list.select(idx);
+        self.load_rows_io();
     }
 
     fn card(&self) -> Option<&Card> {
@@ -870,5 +884,4 @@ sess_sel_text: String::new(),
         let seq: &[u8] = if on { b"\x1b[?1002h\x1b[?1006h" } else { b"\x1b[?1006l\x1b[?1002l" };
         let _ = std::io::stdout().write_all(seq).and_then(|_| std::io::stdout().flush());
     }
-
 }

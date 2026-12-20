@@ -72,6 +72,7 @@ pub fn due(c: &Card, after: u32, today: NaiveDate) -> bool {
     closed_on(c, today).max(back).is_some_and(|d| working_days_between(d, today) > after)
 }
 
+#[allow(clippy::disallowed_methods)] // the clock reader; rules get `now` as a parameter
 pub fn today() -> NaiveDate {
     Local::now().date_naive()
 }
@@ -101,7 +102,7 @@ mod tests {
         let c = card("failed", "- 12-01 10:00 you: Review → Failed");
         assert!(due(&c, 3, d(2026, 12, 7))); // Tue → Mon = 4
         assert!(!due(&c, 3, d(2026, 12, 4))); // 3
-        // closed on a Saturday: counting starts Monday
+                                              // closed on a Saturday: counting starts Monday
         let c = card("done", "- 12-05 10:00 you: Review → Done");
         assert!(!due(&c, 3, d(2026, 12, 9)));
         assert!(due(&c, 3, d(2026, 12, 10)));

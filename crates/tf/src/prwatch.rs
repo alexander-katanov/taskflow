@@ -17,7 +17,6 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 use tf_core::store::{self, now_short};
 use tf_core::{list_projects, Tracker};
 
@@ -151,7 +150,15 @@ fn nodes<'a>(v: &'a Value, k: &str) -> impl Iterator<Item = &'a Value> {
     v.pointer(&format!("/{k}/nodes")).and_then(Value::as_array).into_iter().flatten()
 }
 fn comment(v: &Value) -> Comment {
-    Comment { bot: is_bot(v), id: s(v, "id"), author: login(v), body: s(v, "body"), url: s(v, "url"), path: s(v, "path"), line: v.get("line").and_then(Value::as_u64) }
+    Comment {
+        bot: is_bot(v),
+        id: s(v, "id"),
+        author: login(v),
+        body: s(v, "body"),
+        url: s(v, "url"),
+        path: s(v, "path"),
+        line: v.get("line").and_then(Value::as_u64),
+    }
 }
 
 /// A `pullRequest` object of the GraphQL answer.
@@ -187,10 +194,24 @@ pub fn parse_pr(v: &Value) -> Option<Snapshot> {
         decision: s(v, "reviewDecision"),
         head: s(v, "headRefOid"),
         required: v.pointer("/baseRef/branchProtectionRule/requiredApprovingReviewCount").and_then(Value::as_u64),
-        requested: nodes(v, "reviewRequests").filter_map(|n| n.pointer("/requestedReviewer/login").and_then(Value::as_str).map(String::from)).collect(),
-        reviews: nodes(v, "reviews").map(|n| Review { id: s(n, "id"), author: login(n), state: s(n, "state"), body: s(n, "body"), url: s(n, "url"), commit: n.pointer("/commit/oid").and_then(Value::as_str).unwrap_or("").to_string() }).collect(),
+        requested: nodes(v, "reviewRequests")
+            .filter_map(|n| n.pointer("/requestedReviewer/login").and_then(Value::as_str).map(String::from))
+            .collect(),
+        reviews: nodes(v, "reviews")
+            .map(|n| Review {
+                id: s(n, "id"),
+                author: login(n),
+                state: s(n, "state"),
+                body: s(n, "body"),
+                url: s(n, "url"),
+                commit: n.pointer("/commit/oid").and_then(Value::as_str).unwrap_or("").to_string(),
+            })
+            .collect(),
         threads: nodes(v, "reviewThreads")
-            .map(|t| Thread { resolved: t.get("isResolved").and_then(Value::as_bool).unwrap_or(false), comments: nodes(t, "comments").map(comment).collect() })
+            .map(|t| Thread {
+                resolved: t.get("isResolved").and_then(Value::as_bool).unwrap_or(false),
+                comments: nodes(t, "comments").map(comment).collect(),
+            })
             .collect(),
         comments: nodes(v, "comments").map(comment).collect(),
         checks,
@@ -231,7 +252,11 @@ impl WatchState {
     }
     fn from_json(v: &Value) -> WatchState {
         WatchState {
-            seen: v.get("seen").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            seen: v
+                .get("seen")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
             rerequested: v
                 .get("rerequested")
                 .and_then(Value::as_object)
@@ -239,7 +264,11 @@ impl WatchState {
                 .unwrap_or_default(),
             approved: v.get("approved").and_then(Value::as_bool).unwrap_or(false),
             baselined: v.get("baselined").and_then(Value::as_bool).unwrap_or(false),
-            failed: v.get("failed").and_then(Value::as_array).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default(),
+            failed: v
+                .get("failed")
+                .and_then(Value::as_array)
+                .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                .unwrap_or_default(),
         }
     }
 }
@@ -265,7 +294,8 @@ pub fn feedback(sn: &Snapshot, me: &str, seen: &HashSet<String>) -> Vec<Item> {
     let mut out = vec![];
     for r in &sn.reviews {
         if r.state == "CHANGES_REQUESTED" && r.author != me && !seen.contains(&r.id) {
-            let text = if r.body.trim().is_empty() { "changes requested".to_string() } else { format!("changes requested: {}", clip(&r.body)) };
+            let text =
+                if r.body.trim().is_empty() { "changes requested".to_string() } else { format!("changes requested: {}", clip(&r.body)) };
             out.push(Item { id: r.id.clone(), author: r.author.clone(), url: r.url.clone(), loc: String::new(), text });
         }
     }
@@ -326,7 +356,11 @@ fn short(sha: &str) -> &str {
 /// The card's "Re-review" section: what changed since my last review.
 pub fn rereview_text(sn: &Snapshot, me: &str, pr: &PrRef, seen: &HashSet<String>) -> String {
     let Some(mine) = my_last_review(sn, me) else { return String::new() };
-    let mut l = vec![format!("My last review: {} (on {})", if mine.url.is_empty() { mine.id.clone() } else { mine.url.clone() }, short(&mine.commit))];
+    let mut l = vec![format!(
+        "My last review: {} (on {})",
+        if mine.url.is_empty() { mine.id.clone() } else { mine.url.clone() },
+        short(&mine.commit)
+    )];
     if !sn.head.is_empty() && !mine.commit.is_empty() && sn.head != mine.commit {
         l.push(format!("New commits since then: https://github.com/{}/{}/compare/{}...{}", pr.owner, pr.repo, mine.commit, sn.head));
     } else {
@@ -443,7 +477,11 @@ pub fn status_text(sn: &Snapshot, me: &str, st: &WatchState) -> String {
         for t in &open {
             let last = &t.comments[t.comments.len() - 1];
             // our reply is last: waiting on the thread's other participant
-            let who = if last.author == me { t.comments.iter().find(|c| c.author != me).map_or("reviewer".to_string(), |c| c.author.clone()) } else { "us".to_string() };
+            let who = if last.author == me {
+                t.comments.iter().find(|c| c.author != me).map_or("reviewer".to_string(), |c| c.author.clone())
+            } else {
+                "us".to_string()
+            };
             *on.entry(who).or_default() += 1;
         }
         let w: Vec<String> = on.iter().map(|(k, n)| format!("{k} {n}")).collect();
@@ -511,39 +549,11 @@ pub trait Api {
 /// A hung gh must never hold the dispatcher.
 const GH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Runs `cmd`, returns its stdout; None when it cannot start or does not finish in `limit` (killed).
-/// gh exits non-zero for 304 / 4xx but still prints the headers, so the exit code is not looked at.
-fn run_timeout(mut cmd: Command, limit: std::time::Duration) -> Option<Vec<u8>> {
-    use std::io::Read;
-    use std::process::Stdio;
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
-    let mut pipe = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = vec![];
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    });
-    let start = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => return reader.join().ok(),
-            Ok(None) if start.elapsed() < limit => std::thread::sleep(std::time::Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
-        }
-    }
-}
-
 pub struct GhApi;
 
 impl Api for GhApi {
     fn call(&self, what: &str, ctx: Option<(&str, &str, u64)>, args: &[String]) -> Resp {
-        let mut cmd = Command::new("gh");
-        cmd.arg("api").arg("-i").args(args);
-        let resp = match run_timeout(cmd, GH_TIMEOUT) {
+        let resp = match crate::adapters::Gh::api_with_headers(&crate::adapters::RealGh, args, GH_TIMEOUT) {
             Some(o) => parse_http(&String::from_utf8_lossy(&o)),
             None => {
                 say_global("error", &format!("gh timed out after {}s ({what})", GH_TIMEOUT.as_secs()));
@@ -552,7 +562,13 @@ impl Api for GhApi {
         };
         // an unchanged poll (304) is free and not worth a log line
         let text = if resp.status == 304 { String::new() } else { format!("{what} → {}", resp.status) };
-        events::gh_call(&text, ctx.map(|(p, t, _)| (p, t)), ctx.map(|c| c.2), resp.num("x-ratelimit-remaining"), resp.num("x-ratelimit-reset"));
+        events::gh_call(
+            &text,
+            ctx.map(|(p, t, _)| (p, t)),
+            ctx.map(|c| c.2),
+            resp.num("x-ratelimit-remaining"),
+            resp.num("x-ratelimit-reset"),
+        );
         resp
     }
 }
@@ -578,7 +594,10 @@ fn graphql_query(prs: &[PrRef]) -> String {
         ... on CheckRun{name conclusion status title} ... on StatusContext{context state description}}}}}}}";
     let mut q = String::from("query{");
     for (i, p) in prs.iter().enumerate() {
-        q.push_str(&format!("p{i}: repository(owner:\"{}\",name:\"{}\"){{pullRequest(number:{}){{{FIELDS}}}}} ", p.owner, p.repo, p.number));
+        q.push_str(&format!(
+            "p{i}: repository(owner:\"{}\",name:\"{}\"){{pullRequest(number:{}){{{FIELDS}}}}} ",
+            p.owner, p.repo, p.number
+        ));
     }
     q.push('}');
     q
@@ -628,7 +647,11 @@ fn state_path(t: &Tracker, id: &str) -> PathBuf {
 }
 
 fn load_state(t: &Tracker, id: &str) -> WatchState {
-    fs::read_to_string(state_path(t, id)).ok().and_then(|x| serde_json::from_str::<Value>(&x).ok()).map(|v| WatchState::from_json(&v)).unwrap_or_default()
+    fs::read_to_string(state_path(t, id))
+        .ok()
+        .and_then(|x| serde_json::from_str::<Value>(&x).ok())
+        .map(|v| WatchState::from_json(&v))
+        .unwrap_or_default()
 }
 
 fn save_state(t: &Tracker, id: &str, st: &WatchState) {
@@ -739,7 +762,10 @@ impl Watcher {
             self.me = serde_json::from_str::<Value>(&r.body).ok().and_then(|v| v.get("login").and_then(Value::as_str).map(String::from));
             if self.me.is_none() && self.backoff_until <= now {
                 self.backoff_until = now + NO_LOGIN_BACKOFF;
-                say_global("error", &format!("who am I answered {} without a login: not asking again for {} min", r.status, NO_LOGIN_BACKOFF / 60));
+                say_global(
+                    "error",
+                    &format!("who am I answered {} without a login: not asking again for {} min", r.status, NO_LOGIN_BACKOFF / 60),
+                );
             }
         }
         self.me.clone()
@@ -783,7 +809,10 @@ impl Watcher {
             }
             _ => {
                 if self.notif_ok != Some(false) {
-                    say_global("pr", &format!("notifications not available (status {}): checking every {}s instead", r.status, FULL_REFRESH_NO_NOTIF));
+                    say_global(
+                        "pr",
+                        &format!("notifications not available (status {}): checking every {}s instead", r.status, FULL_REFRESH_NO_NOTIF),
+                    );
                 }
                 self.notif_ok = Some(false);
                 false
@@ -829,7 +858,15 @@ fn apply(api: &dyn Api, w: &Watched, t: &mut Tracker, sn: &Snapshot, me: &str) -
         "CLOSED" => {
             ops::change_status(t, &id, "needs_input", WHO, Some("PR closed without merge"), true)?;
             let c = t.get_mut(&id)?;
-            c.append("Questions", &format!("- [{} lead] PR #{} was closed without being merged ({}): reopen it, open a new one, or close the task?", now_short(), w.pr.number, w.pr.url()));
+            c.append(
+                "Questions",
+                &format!(
+                    "- [{} lead] PR #{} was closed without being merged ({}): reopen it, open a new one, or close the task?",
+                    now_short(),
+                    w.pr.number,
+                    w.pr.url()
+                ),
+            );
             t.save(&id)?;
             say(&w.project, &id, "pr", &format!("PR #{} closed unmerged → Needs input", w.pr.number));
             return Ok(());
@@ -860,7 +897,9 @@ fn apply(api: &dyn Api, w: &Watched, t: &mut Tracker, sn: &Snapshot, me: &str) -
         st.seen.extend(keys.iter().cloned());
         let why: Vec<&str> = [("head:", "new commits"), ("rereq:", "re-requested"), ("", "replies in my threads")]
             .iter()
-            .filter(|(p, _)| keys.iter().any(|k| if p.is_empty() { !k.starts_with("head:") && !k.starts_with("rereq:") } else { k.starts_with(p) }))
+            .filter(|(p, _)| {
+                keys.iter().any(|k| if p.is_empty() { !k.starts_with("head:") && !k.starts_with("rereq:") } else { k.starts_with(p) })
+            })
             .map(|(_, n)| *n)
             .collect();
         let msg = ops::reject(t, &id, &format!("PR re-review needed ({}), see Re-review", why.join(", ")), WHO)?;
@@ -890,7 +929,12 @@ fn apply(api: &dyn Api, w: &Watched, t: &mut Tracker, sn: &Snapshot, me: &str) -
         t.save(&id)?;
         st.seen.extend(items.iter().map(|i| i.id.clone()));
         let who: Vec<String> = items.iter().map(|i| i.author.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
-        let msg = ops::reject(t, &id, &format!("PR review feedback ({} item(s) from {}), see Review feedback", items.len(), who.join(", ")), WHO)?;
+        let msg = ops::reject(
+            t,
+            &id,
+            &format!("PR review feedback ({} item(s) from {}), see Review feedback", items.len(), who.join(", ")),
+            WHO,
+        )?;
         save_state(t, &id, &st);
         say(&w.project, &id, "pr", &format!("PR #{}: {} feedback item(s) → {msg}", w.pr.number, items.len()));
         return Ok(());
@@ -922,6 +966,7 @@ fn apply(api: &dyn Api, w: &Watched, t: &mut Tracker, sn: &Snapshot, me: &str) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     fn c(id: &str, who: &str) -> Comment {
         Comment { id: id.into(), author: who.into(), body: format!("text {id}"), url: format!("u/{id}"), ..Default::default() }
@@ -974,10 +1019,12 @@ mod tests {
 
     #[test]
     fn our_own_messages_and_resolved_threads_are_not_feedback() {
-        let mut sn = Snapshot::default();
-        sn.comments = vec![c("a", "me")];
-        sn.reviews = vec![Review { id: "r".into(), author: "me".into(), state: "CHANGES_REQUESTED".into(), ..Default::default() }];
-        sn.threads = vec![thread(true, vec![c("t1", "bob")]), thread(false, vec![c("t2", "bob"), c("t3", "me")])];
+        let mut sn = Snapshot {
+            comments: vec![c("a", "me")],
+            reviews: vec![Review { id: "r".into(), author: "me".into(), state: "CHANGES_REQUESTED".into(), ..Default::default() }],
+            threads: vec![thread(true, vec![c("t1", "bob")]), thread(false, vec![c("t2", "bob"), c("t3", "me")])],
+            ..Default::default()
+        };
         assert!(feedback(&sn, "me", &HashSet::new()).is_empty());
         // a new reviewer message after our reply is feedback again
         sn.threads[1].comments.push(c("t4", "bob"));
@@ -1001,8 +1048,14 @@ mod tests {
     #[test]
     fn rerequest_only_when_every_conversation_of_the_reviewer_is_answered() {
         let st = WatchState::default();
-        let mut sn = Snapshot::default();
-        sn.threads = vec![thread(false, vec![c("1", "bob"), c("2", "me")]), thread(false, vec![c("3", "bob")]), thread(false, vec![c("4", "ann"), c("5", "me")])];
+        let mut sn = Snapshot {
+            threads: vec![
+                thread(false, vec![c("1", "bob"), c("2", "me")]),
+                thread(false, vec![c("3", "bob")]),
+                thread(false, vec![c("4", "ann"), c("5", "me")]),
+            ],
+            ..Default::default()
+        };
         // bob has an unanswered thread; ann is fully answered
         assert_eq!(rerequest(&sn, "me", &st), vec!["ann"]);
         sn.threads[1].comments.push(c("6", "me"));
@@ -1023,15 +1076,21 @@ mod tests {
 
     #[test]
     fn status_says_who_a_conversation_waits_on() {
-        let mut sn = Snapshot::default();
-        sn.threads = vec![thread(false, vec![c("1", "bob")]), thread(false, vec![c("2", "ann"), c("3", "me")])];
+        let sn = Snapshot {
+            threads: vec![thread(false, vec![c("1", "bob")]), thread(false, vec![c("2", "ann"), c("3", "me")])],
+            ..Default::default()
+        };
         let t = status_text(&sn, "me", &WatchState::default());
         assert!(t.contains("open conversations: 2 (waiting on: ann 1, us 1)"), "{t}");
     }
 
     #[test]
     fn backoff_follows_retry_after_then_reset() {
-        let r = |h: &[(&str, &str)], status| Resp { status, headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(), body: String::new() };
+        let r = |h: &[(&str, &str)], status| Resp {
+            status,
+            headers: h.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect(),
+            body: String::new(),
+        };
         assert_eq!(backoff_secs(&r(&[("retry-after", "30")], 429), 1000), 30);
         assert_eq!(backoff_secs(&r(&[("x-ratelimit-remaining", "0"), ("x-ratelimit-reset", "1500")], 403), 1000), 500);
         assert_eq!(backoff_secs(&r(&[], 403), 1000), DEFAULT_BACKOFF);
@@ -1112,7 +1171,10 @@ mod tests {
 
     #[test]
     fn query_has_one_alias_per_pr() {
-        let q = graphql_query(&[PrRef { owner: "a".into(), repo: "b".into(), number: 1 }, PrRef { owner: "c".into(), repo: "d".into(), number: 2 }]);
+        let q = graphql_query(&[
+            PrRef { owner: "a".into(), repo: "b".into(), number: 1 },
+            PrRef { owner: "c".into(), repo: "d".into(), number: 2 },
+        ]);
         assert!(q.contains("p0: repository(owner:\"a\",name:\"b\")") && q.contains("p1: repository(owner:\"c\""));
     }
 
@@ -1210,12 +1272,14 @@ mod tests {
     #[test]
     fn bot_comments_are_noise_but_bot_threads_and_reviews_are_feedback() {
         let bot = |id: &str| Comment { bot: true, ..c(id, "deploy[bot]") };
-        let mut sn = Snapshot::default();
-        sn.comments = vec![bot("pc")];
+        let mut sn = Snapshot { comments: vec![bot("pc")], ..Default::default() };
         assert!(feedback(&sn, "me", &HashSet::new()).is_empty());
-        assert!(rerequest(&Snapshot { comments: vec![bot("pc"), c("m", "me")], ..Default::default() }, "me", &WatchState::default()).is_empty());
+        assert!(
+            rerequest(&Snapshot { comments: vec![bot("pc"), c("m", "me")], ..Default::default() }, "me", &WatchState::default()).is_empty()
+        );
         sn.threads = vec![thread(false, vec![Comment { bot: true, ..c("bt", "ai-review[bot]") }])];
-        sn.reviews = vec![Review { id: "br".into(), author: "ai-review[bot]".into(), state: "CHANGES_REQUESTED".into(), ..Default::default() }];
+        sn.reviews =
+            vec![Review { id: "br".into(), author: "ai-review[bot]".into(), state: "CHANGES_REQUESTED".into(), ..Default::default() }];
         let ids: Vec<String> = feedback(&sn, "me", &HashSet::new()).into_iter().map(|i| i.id).collect();
         assert_eq!(ids, vec!["br", "bt"]);
         // parsing: type Bot or a [bot] login
@@ -1232,12 +1296,12 @@ mod tests {
         let started = std::time::Instant::now();
         let mut slow = Command::new("sleep");
         slow.arg("30");
-        assert!(run_timeout(slow, std::time::Duration::from_millis(300)).is_none());
+        assert!(crate::adapters::gh::run_timeout(slow, std::time::Duration::from_millis(300)).is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
         let mut quick = Command::new("echo");
         quick.arg("hi");
-        assert_eq!(run_timeout(quick, std::time::Duration::from_secs(5)).unwrap(), b"hi\n");
-        assert!(run_timeout(Command::new("/nonexistent/gh"), std::time::Duration::from_secs(1)).is_none());
+        assert_eq!(crate::adapters::gh::run_timeout(quick, std::time::Duration::from_secs(5)).unwrap(), b"hi\n");
+        assert!(crate::adapters::gh::run_timeout(Command::new("/nonexistent/gh"), std::time::Duration::from_secs(1)).is_none());
     }
 
     #[test]

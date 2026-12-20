@@ -42,6 +42,25 @@ pub fn one_line(s: &str) -> String {
     sanitize(s).replace("\r\n", " ").replace(['\n', '\t'], " ")
 }
 
+/// Lines starting with `# ` or `## ` in user text become `### `, so they cannot collide
+/// with the card's own `## Section` headings.
+pub fn demote_headings(s: &str) -> String {
+    if !s.lines().any(|l| l.starts_with("# ") || l.starts_with("## ")) {
+        return s.to_string();
+    }
+    let mut out: Vec<String> = s
+        .lines()
+        .map(|l| match l.strip_prefix("## ").or_else(|| l.strip_prefix("# ")) {
+            Some(rest) => format!("### {rest}"),
+            None => l.to_string(),
+        })
+        .collect();
+    if s.ends_with('\n') {
+        out.push(String::new());
+    }
+    out.join("\n")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -66,23 +85,4 @@ mod tests {
     fn one_line_flattens() {
         assert_eq!(one_line("a\r\nb\tc"), "a b c");
     }
-}
-
-/// Lines starting with `# ` or `## ` in user text become `### `, so they cannot collide
-/// with the card's own `## Section` headings.
-pub fn demote_headings(s: &str) -> String {
-    if !s.lines().any(|l| l.starts_with("# ") || l.starts_with("## ")) {
-        return s.to_string();
-    }
-    let mut out: Vec<String> = s
-        .lines()
-        .map(|l| match l.strip_prefix("## ").or_else(|| l.strip_prefix("# ")) {
-            Some(rest) => format!("### {rest}"),
-            None => l.to_string(),
-        })
-        .collect();
-    if s.ends_with('\n') {
-        out.push(String::new());
-    }
-    out.join("\n")
 }

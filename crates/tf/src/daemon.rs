@@ -2,13 +2,14 @@
 //! tasks are ready, resumes them after an answer or a fixed impediment, restarts crashed ones, and
 //! runs the delivery phase after accept. Installed as a launchd agent so it survives closed terminals.
 
+use crate::adapters::{Procs, RealProcs};
 use crate::dispatch_events::{self as events, Event};
 use crate::run::{after_accept_steps, lead_limit, pid_alive, running_lead};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::Duration;
 use tf_core::store::{self, now_short};
 use tf_core::{list_projects, Tracker};
@@ -29,9 +30,7 @@ fn log_file() -> PathBuf {
     store::home().join("tfd.log")
 }
 fn plist_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/LaunchAgents")
-        .join(format!("{LABEL}.plist"))
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/LaunchAgents").join(format!("{LABEL}.plist"))
 }
 
 /// Build recorded by the running dispatcher; None if it is not running or predates the record.
@@ -114,7 +113,12 @@ pub fn run_forever() -> Result<()> {
     events::trim();
     events::emit(Event::new("system", format!("dispatcher started (build {}, pid {})", env!("TF_VERSION"), std::process::id())));
     let mut d = Dispatcher {
-        status: events::Status { build: env!("TF_VERSION").into(), pid: std::process::id(), started: crate::phase::now(), next: String::new() },
+        status: events::Status {
+            build: env!("TF_VERSION").into(),
+            pid: std::process::id(),
+            started: crate::phase::now(),
+            next: String::new(),
+        },
         ..Default::default()
     };
     loop {
@@ -224,7 +228,10 @@ impl Dispatcher {
             // a task that is no longer waiting must not keep a "queued" state
             for c in t.tasks() {
                 let id = c.id();
-                if !waiting.contains(&id) && !self.jobs.contains_key(&(name.clone(), id.clone())) && crate::phase::read(&t, &id).is_some_and(|p| p.phase == crate::phase::QUEUED || p.phase == crate::phase::LIMIT) {
+                if !waiting.contains(&id)
+                    && !self.jobs.contains_key(&(name.clone(), id.clone()))
+                    && crate::phase::read(&t, &id).is_some_and(|p| p.phase == crate::phase::QUEUED || p.phase == crate::phase::LIMIT)
+                {
                     crate::phase::clear(&t, &id);
                 }
             }
@@ -314,7 +321,8 @@ impl Dispatcher {
     /// The task is ready but cannot start: say why in its state file (the board shows it) and, when
     /// the reason changed, in the dispatcher log.
     fn queued(&mut self, t: &Tracker, project: &str, id: &str, why: &str) {
-        let same = crate::phase::read(t, id).is_some_and(|p| p.phase == crate::phase::QUEUED && p.detail == why && p.pid == std::process::id());
+        let same =
+            crate::phase::read(t, id).is_some_and(|p| p.phase == crate::phase::QUEUED && p.detail == why && p.pid == std::process::id());
         if !same {
             crate::phase::write(t, id, crate::phase::QUEUED, why, std::process::id(), 0);
         }
@@ -333,17 +341,22 @@ impl Dispatcher {
 
     fn spawn(&mut self, project: &str, id: &str, kind: Kind, chrome: bool) -> Result<()> {
         let exe = std::env::current_exe()?;
-        let mut cmd = Command::new(exe);
-        cmd.args(["-p", project, "run", id, "-q"]);
-        if kind == Kind::Delivery {
-            cmd.arg("--deliver");
-        }
         let out = fs::OpenOptions::new().create(true).append(true).open(log_file())?;
-        cmd.stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
-        let child = cmd.spawn().context("failed to start tf run")?;
+        let (so, se) = (out.try_clone()?, out);
+        let child = RealProcs
+            .spawn_with(exe.as_os_str(), &mut |cmd| {
+                cmd.args(["-p", project, "run", id, "-q"]);
+                if kind == Kind::Delivery {
+                    cmd.arg("--deliver");
+                }
+                cmd.stdin(Stdio::null()).stdout(so.try_clone().unwrap()).stderr(se.try_clone().unwrap());
+            })
+            .context("failed to start tf run")?;
         let what = if kind == Kind::Delivery { "delivery" } else { "lead" };
         log(&format!("{project} {id}: started {what} (pid {})", child.id()));
-        events::emit(Event::new(if kind == Kind::Delivery { "delivery" } else { "lead" }, format!("started {what} for {id}")).task(project, id));
+        events::emit(
+            Event::new(if kind == Kind::Delivery { "delivery" } else { "lead" }, format!("started {what} for {id}")).task(project, id),
+        );
         self.decided.remove(&(project.to_string(), id.to_string()));
         self.jobs.insert((project.to_string(), id.to_string()), Job { child, kind, chrome });
         Ok(())
@@ -359,11 +372,8 @@ impl Dispatcher {
         }
         for ((project, id), kind, st) in done {
             self.jobs.remove(&(project.clone(), id.clone()));
-            let status = list_projects()?
-                .into_iter()
-                .find(|p| p.name == project)
-                .and_then(|p| Tracker::load(p).ok())
-                .and_then(|t| t.status_of(&id));
+            let status =
+                list_projects()?.into_iter().find(|p| p.name == project).and_then(|p| Tracker::load(p).ok()).and_then(|t| t.status_of(&id));
             let key = (project.clone(), id.clone());
             if counts_as_no_handoff(kind, status.as_deref(), crate::accounts::any_limited()) {
                 *self.no_handoff.entry(key).or_insert(0) += 1;
@@ -374,7 +384,10 @@ impl Dispatcher {
             log(&format!("{project} {id}: run finished ({st}), status {status}"));
             let what = if kind == Kind::Delivery { "delivery" } else { "lead" };
             let how = if st.success() { "finished" } else { "failed" };
-            events::emit(Event::new(what, format!("{what} for {id} {how}, task is now {}", if status.is_empty() { "unknown" } else { &status })).task(&project, &id));
+            events::emit(
+                Event::new(what, format!("{what} for {id} {how}, task is now {}", if status.is_empty() { "unknown" } else { &status }))
+                    .task(&project, &id),
+            );
         }
         Ok(())
     }
@@ -382,7 +395,7 @@ impl Dispatcher {
     fn to_impediment(&self, t: &Tracker, id: &str) -> Result<()> {
         let mut t = Tracker::load(t.project.clone())?;
         let c = t.get_mut(id)?;
-        c.front.set_raw("status", "impediment");
+        crate::ops::set_status_auto(c, "impediment");
         c.append(
             "History",
             &format!(
@@ -392,7 +405,10 @@ impl Dispatcher {
         );
         t.save(id)?;
         log(&format!("{} {id}: → impediment (no hand-off)", t.project.name));
-        events::emit(Event::new("lead", format!("{id} → Impediment: the lead stopped {MAX_NO_HANDOFF} times without a hand-off")).task(&t.project.name, id));
+        events::emit(
+            Event::new("lead", format!("{id} → Impediment: the lead stopped {MAX_NO_HANDOFF} times without a hand-off"))
+                .task(&t.project.name, id),
+        );
         Ok(())
     }
 }
@@ -403,21 +419,10 @@ fn counts_as_no_handoff(kind: Kind, status: Option<&str>, limited: bool) -> bool
     kind == Kind::Lead && status == Some("in_progress") && !limited
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn usage_limit_is_not_a_missing_handoff() {
-        assert!(counts_as_no_handoff(Kind::Lead, Some("in_progress"), false));
-        assert!(!counts_as_no_handoff(Kind::Lead, Some("in_progress"), true));
-        assert!(!counts_as_no_handoff(Kind::Lead, Some("review"), false));
-        assert!(!counts_as_no_handoff(Kind::Delivery, Some("in_progress"), false));
-    }
-}
-
 pub(crate) fn uid() -> Result<String> {
-    let o = Command::new("id").arg("-u").output()?;
+    let o = RealProcs.output_with("id".as_ref(), &mut |c| {
+        c.arg("-u");
+    })?;
     Ok(String::from_utf8_lossy(&o.stdout).trim().to_string())
 }
 
@@ -455,9 +460,15 @@ pub fn install() -> Result<()> {
     );
     let pp = plist_path();
     fs::create_dir_all(pp.parent().unwrap())?;
-    let _ = Command::new("launchctl").args(["bootout", &format!("gui/{}/{LABEL}", uid()?)]).stderr(Stdio::null()).status();
+    let gui = format!("gui/{}/{LABEL}", uid()?);
+    let _ = RealProcs.status_with("launchctl".as_ref(), &mut |c| {
+        c.args(["bootout", &gui]).stderr(Stdio::null());
+    });
     fs::write(&pp, plist)?;
-    let st = Command::new("launchctl").args(["bootstrap", &format!("gui/{}", uid()?), &pp.display().to_string()]).status()?;
+    let domain = format!("gui/{}", uid()?);
+    let st = RealProcs.status_with("launchctl".as_ref(), &mut |c| {
+        c.args(["bootstrap", &domain, &pp.display().to_string()]);
+    })?;
     if !st.success() {
         bail!("launchctl bootstrap failed ({st})");
     }
@@ -479,7 +490,10 @@ pub fn start() -> Result<(u32, Option<Child>)> {
         return Ok((pid, None));
     }
     if installed() {
-        let _ = Command::new("launchctl").args(["kickstart", &format!("gui/{}/{LABEL}", uid()?)]).status();
+        let gui = format!("gui/{}/{LABEL}", uid()?);
+        let _ = RealProcs.status_with("launchctl".as_ref(), &mut |c| {
+            c.args(["kickstart", &gui]);
+        });
         std::thread::sleep(Duration::from_millis(500));
         return daemon_pid().map(|p| (p, None)).context("launchd agent is installed but not running; see tfd.log");
     }
@@ -489,15 +503,18 @@ pub fn start() -> Result<(u32, Option<Child>)> {
     };
     fs::create_dir_all(store::home())?;
     let out = fs::OpenOptions::new().create(true).append(true).open(log_file())?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["daemon", "run"]).stdin(Stdio::null()).stdout(out.try_clone()?).stderr(out);
-    unsafe {
-        cmd.pre_exec(|| {
-            libc::setsid();
-            Ok(())
-        });
-    }
-    let child = cmd.spawn().context("failed to start tf daemon")?;
+    let (so, se) = (out.try_clone()?, out);
+    let child = RealProcs
+        .spawn_with(exe.as_os_str(), &mut |cmd| {
+            cmd.args(["daemon", "run"]).stdin(Stdio::null()).stdout(so.try_clone().unwrap()).stderr(se.try_clone().unwrap());
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setsid();
+                    Ok(())
+                });
+            }
+        })
+        .context("failed to start tf daemon")?;
     Ok((child.id(), Some(child)))
 }
 
@@ -516,7 +533,10 @@ pub fn stop() -> Result<()> {
 }
 
 pub fn uninstall() -> Result<()> {
-    let _ = Command::new("launchctl").args(["bootout", &format!("gui/{}/{LABEL}", uid()?)]).status();
+    let gui = format!("gui/{}/{LABEL}", uid()?);
+    let _ = RealProcs.status_with("launchctl".as_ref(), &mut |c| {
+        c.args(["bootout", &gui]);
+    });
     let pp = plist_path();
     if pp.exists() {
         fs::remove_file(&pp)?;
@@ -539,4 +559,17 @@ pub fn status() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_limit_is_not_a_missing_handoff() {
+        assert!(counts_as_no_handoff(Kind::Lead, Some("in_progress"), false));
+        assert!(!counts_as_no_handoff(Kind::Lead, Some("in_progress"), true));
+        assert!(!counts_as_no_handoff(Kind::Lead, Some("review"), false));
+        assert!(!counts_as_no_handoff(Kind::Delivery, Some("in_progress"), false));
+    }
 }

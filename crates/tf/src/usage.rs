@@ -141,7 +141,7 @@ pub fn session_total(dir: &Path, sid: &str) -> f64 {
             (Some(s), u) if s == sid && !u.is_empty() => Some(u.cost),
             _ => None,
         })
-        .last()
+        .next_back()
         .unwrap_or(0.0)
 }
 

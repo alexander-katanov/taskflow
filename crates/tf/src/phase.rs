@@ -139,7 +139,12 @@ pub fn view(t: &Tracker, c: &Card) -> Option<View> {
     let blocked = !t.open_blockers(c).is_empty();
     // a lead started by an older tf has no state file: its pid file still says it runs
     if read(t, &id).is_none() && crate::run::running_lead(t, &id).is_some() {
-        return Some(View { icon: "▶", short: "running".into(), long: "running (no state file: started by an older tf)".into(), level: Level::Normal });
+        return Some(View {
+            icon: "▶",
+            short: "running".into(),
+            long: "running (no state file: started by an older tf)".into(),
+            level: Level::Normal,
+        });
     }
     // a limit phase only means something while the limit holds
     let ph = read(t, &id).filter(|p| p.phase != LIMIT || crate::accounts::any_limited());
@@ -153,28 +158,52 @@ pub fn view_of(ph: Option<Phase>, in_progress: bool, blocked: bool, pause: bool,
         let p = ph.unwrap();
         let since = dur(now.saturating_sub(p.since));
         let quiet = now.saturating_sub(p.updated);
-        let step = if p.step_since > 0 && !p.detail.is_empty() { format!("{} running {}", p.detail, dur(now.saturating_sub(p.step_since))) } else { p.detail.clone() };
+        let step = if p.step_since > 0 && !p.detail.is_empty() {
+            format!("{} running {}", p.detail, dur(now.saturating_sub(p.step_since)))
+        } else {
+            p.detail.clone()
+        };
         if pause || p.phase == STOPPING {
             return mk("‖", "pausing".into(), format!("pausing · stops at the next safe point · {since}"), Level::Normal);
         }
         if quiet > STUCK_SECS && matches!(p.phase.as_str(), RUNNING | STARTING) {
             let last = if p.detail.is_empty() { String::new() } else { format!(" · last: {}", p.detail) };
-            return mk("⚠", format!("no progress for {}", dur(quiet)), format!("{} · no progress for {}{last}", p.phase, dur(quiet)), Level::Warn);
+            return mk(
+                "⚠",
+                format!("no progress for {}", dur(quiet)),
+                format!("{} · no progress for {}{last}", p.phase, dur(quiet)),
+                Level::Warn,
+            );
         }
         return match p.phase.as_str() {
             PREPARING => mk("⟳", format!("preparing {}", p.detail), format!("preparing · {} · {since}", p.detail), Level::Normal),
             STARTING => mk("▶", "starting".into(), format!("starting · {} · {since}", p.detail), Level::Normal),
-            _ => mk("▶", format!("running · {step}"), format!("running · {step} · last event {} ago · run {since}", dur(quiet)), Level::Normal),
+            _ => mk(
+                "▶",
+                format!("running · {step}"),
+                format!("running · {step} · last event {} ago · run {since}", dur(quiet)),
+                Level::Normal,
+            ),
         };
     }
     if blocked || !(in_progress || ph.as_ref().is_some_and(|p| p.phase == QUEUED)) {
         return None;
     }
     if let Some(p) = ph.as_ref().filter(|p| p.phase == LIMIT && in_progress) {
-        return mk("⏳", format!("waiting for usage limit · resets {}", p.detail), format!("waiting for usage limit · resets {} · the lead continues after the reset", p.detail), Level::Warn);
+        return mk(
+            "⏳",
+            format!("waiting for usage limit · resets {}", p.detail),
+            format!("waiting for usage limit · resets {} · the lead continues after the reset", p.detail),
+            Level::Warn,
+        );
     }
     if pause {
-        return mk("‖", "stale pause request".into(), "stale pause request: no run is alive (cleaned up by the dispatcher)".into(), Level::Dim);
+        return mk(
+            "‖",
+            "stale pause request".into(),
+            "stale pause request: no run is alive (cleaned up by the dispatcher)".into(),
+            Level::Dim,
+        );
     }
     if !daemon {
         return mk("⏳", "queued: dispatcher off".into(), "queued: dispatcher (tf daemon) is not running".into(), Level::Warn);
@@ -220,7 +249,12 @@ mod tests {
         assert_eq!((a.phase.as_str(), a.detail.as_str()), (PREPARING, "git fetch 1/5"));
         let mut b = a.clone();
         b.since -= 100;
-        fs::write(path(&t, &id), json!({"phase": b.phase, "detail": b.detail, "since": b.since, "pid": b.pid, "updated": b.updated, "step_since": 0}).to_string()).unwrap();
+        fs::write(
+            path(&t, &id),
+            json!({"phase": b.phase, "detail": b.detail, "since": b.since, "pid": b.pid, "updated": b.updated, "step_since": 0})
+                .to_string(),
+        )
+        .unwrap();
         write(&t, &id, PREPARING, "git fetch 2/5", std::process::id(), 0);
         let c = read(&t, &id).unwrap();
         assert_eq!(c.since, b.since, "same phase keeps since");

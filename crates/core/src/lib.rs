@@ -1,6 +1,9 @@
+#![deny(clippy::disallowed_methods)]
+pub mod accounts;
 pub mod archive;
 pub mod card;
 pub mod front;
+pub mod limit;
 pub mod model;
 pub mod store;
 pub mod text;

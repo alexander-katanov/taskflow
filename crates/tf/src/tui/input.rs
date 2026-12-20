@@ -230,21 +230,20 @@ pub(super) fn edit_key(inp: &mut Input, k: &KeyEvent) -> bool {
     true
 }
 
-
 impl App {
     pub(super) fn no_project(&mut self) {
         self.flash("no project yet: the main session and tasks belong to a project — press i to create one", true);
     }
 
     pub(super) fn open_input(&mut self, kind: InputKind, prompt: String) {
-        self.input = Some(Input::new(kind, prompt));
+        self.show_input(Input::new(kind, prompt));
     }
 
     pub(super) fn on_input_key(&mut self, k: KeyEvent) {
-        let Some(inp) = self.input.as_mut() else { return };
+        let Some(inp) = self.input_mut() else { return };
         if let InputKind::Confirm(id, action) = &inp.kind {
             let (id, action) = (id.clone(), *action);
-            self.input = None;
+            self.close_overlay(OverlayKind::Input);
             if matches!(action, Action::AcceptDone) && k.code == KeyCode::Char('f') {
                 self.act(|t| ops::accept_as(t, &id, WHO, Some("failed")));
                 return;
@@ -288,10 +287,10 @@ impl App {
             match k.code {
                 KeyCode::Up | KeyCode::Char('k') => p.sel = (p.sel + n - 1) % n,
                 KeyCode::Down | KeyCode::Char('j') => p.sel = (p.sel + 1) % n,
-                KeyCode::Esc => self.input = None,
+                KeyCode::Esc => self.close_overlay(OverlayKind::Input),
                 KeyCode::Enter => {
                     let p = p.clone();
-                    self.input = None;
+                    self.close_overlay(OverlayKind::Input);
                     self.account_chosen(p);
                 }
                 _ => {}
@@ -318,7 +317,7 @@ impl App {
                 }
                 KeyCode::Esc => {
                     let st = st.clone();
-                    self.input = None;
+                    self.close_overlay(OverlayKind::Input);
                     // esc skips the step: a new session starts a fresh conversation
                     if let Some(name) = st.new_name {
                         self.new_session(&name, None);
@@ -328,7 +327,7 @@ impl App {
                 KeyCode::Enter => {
                     let typed = inp.buf.trim().to_string();
                     let st = st.clone();
-                    self.input = None;
+                    self.close_overlay(OverlayKind::Input);
                     let id = if !typed.is_empty() { Some(typed) } else { st.sel.and_then(|i| st.convs.get(i)).map(|c| c.id.clone()) };
                     match (st.new_name, id) {
                         (Some(name), id) => self.new_session(&name, id.as_deref()),
@@ -344,9 +343,9 @@ impl App {
             }
         }
         match k.code {
-            KeyCode::Esc => self.input = None,
+            KeyCode::Esc => self.close_overlay(OverlayKind::Input),
             KeyCode::Enter if !k.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SHIFT) => {
-                let inp = self.input.take().unwrap();
+                let inp = self.take_input().unwrap();
                 self.submit(inp);
             }
             _ => {

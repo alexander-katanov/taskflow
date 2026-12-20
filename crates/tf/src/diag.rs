@@ -1,9 +1,9 @@
 //! `tf trace` (readable summary of the timing trace) and `tf debug bundle` (one file to send).
+use crate::adapters::{Procs, RealProcs};
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use tf_core::store::home;
 use tf_core::trace::{read_since, trace_dir, Rec};
 
@@ -48,8 +48,15 @@ fn long_running(op: &str) -> bool {
 
 fn tree(out: &mut String, recs: &[Rec], kids: &HashMap<&str, Vec<usize>>, i: usize, depth: usize, total: u64) {
     let r = &recs[i];
-    let pct = if total > 0 { format!("{:>3}%", r.ms * 100 / total) } else { "    ".into() };
-    out.push_str(&format!("  {}{:<w$} {:>7} ms {pct}  ({})\n", "  ".repeat(depth), label(r), r.ms, r.proc_, w = 40usize.saturating_sub(depth * 2)));
+    let pct = (r.ms * 100).checked_div(total).map_or_else(|| "    ".into(), |p| format!("{p:>3}%"));
+    out.push_str(&format!(
+        "  {}{:<w$} {:>7} ms {pct}  ({})\n",
+        "  ".repeat(depth),
+        label(r),
+        r.ms,
+        r.proc_,
+        w = 40usize.saturating_sub(depth * 2)
+    ));
     if let Some(ks) = kids.get(r.id.as_str()) {
         let mut ks = ks.clone();
         ks.sort_by_key(|k| recs[*k].ts);
@@ -69,7 +76,7 @@ pub fn render(recs: &[Rec], slow_ms: u64, op: Option<&str>) -> String {
         return out;
     }
     let mut slow: Vec<&&Rec> = sel.iter().filter(|r| r.ms >= slow_ms && (op.is_some() || !long_running(&r.op))).collect();
-    slow.sort_by(|a, b| b.ms.cmp(&a.ms));
+    slow.sort_by_key(|a| std::cmp::Reverse(a.ms));
     out.push_str(&format!("\nSlowest operations (>= {slow_ms} ms):\n"));
     if slow.is_empty() {
         out.push_str("  none\n");
@@ -86,7 +93,7 @@ pub fn render(recs: &[Rec], slow_ms: u64, op: Option<&str>) -> String {
         e.3 += (r.res != "ok") as u64;
     }
     let mut tot: Vec<_> = tot.into_iter().collect();
-    tot.sort_by(|a, b| b.1 .1.cmp(&a.1 .1));
+    tot.sort_by_key(|a| std::cmp::Reverse(a.1 .1));
     out.push_str("\nTotals by operation:\n");
     out.push_str(&format!("  {:<26} {:>6} {:>10} {:>8} {:>7}\n", "operation", "count", "total ms", "max ms", "errors"));
     for (o, (n, t, m, e)) in tot.iter().take(20) {
@@ -146,11 +153,21 @@ fn tail_lines(path: &Path, n: usize) -> String {
 }
 
 fn cmd_out(prog: &str, args: &[&str]) -> String {
-    Command::new(prog).args(args).output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    RealProcs
+        .output_with(prog.as_ref(), &mut |c| {
+            c.args(args);
+        })
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default()
 }
 
 fn mtime(p: &Path) -> String {
-    fs::metadata(p).and_then(|m| m.modified()).ok().map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string()).unwrap_or_else(|| "n/a".into())
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .map(|t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| "n/a".into())
 }
 
 /// Builds the bundle's files in `dir`; returns what is inside, one line per file.
@@ -162,13 +179,25 @@ pub fn collect(dir: &Path, recs: &[Rec], since: &str) -> Result<Vec<String>> {
     fs::write(dir.join("trace.jsonl"), &trace)?;
     list.push(format!("trace.jsonl: {} timing spans from the last {since}", recs.len()));
 
-    let mut info = format!("tf {}\nmachine {machine}\nmade {}\nos {}\narch {}\n", env!("TF_VERSION"), chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), cmd_out("uname", &["-sr"]), cmd_out("uname", &["-m"]));
-    info.push_str(&format!("dispatcher: {}\n", match crate::daemon::daemon_pid() {
-        Some(p) => format!("running (pid {p}, pid file written {})", mtime(&home().join("tfd.pid"))),
-        None => "not running".into(),
-    }));
+    let mut info = format!(
+        "tf {}\nmachine {machine}\nmade {}\nos {}\narch {}\n",
+        env!("TF_VERSION"),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        cmd_out("uname", &["-sr"]),
+        cmd_out("uname", &["-m"])
+    );
+    info.push_str(&format!(
+        "dispatcher: {}\n",
+        match crate::daemon::daemon_pid() {
+            Some(p) => format!("running (pid {p}, pid file written {})", mtime(&home().join("tfd.pid"))),
+            None => "not running".into(),
+        }
+    ));
     let sock = crate::session::socket_path();
-    info.push_str(&format!("session server: {}\n", if sock.exists() { format!("socket present, created {}", mtime(&sock)) } else { "not running".to_string() }));
+    info.push_str(&format!(
+        "session server: {}\n",
+        if sock.exists() { format!("socket present, created {}", mtime(&sock)) } else { "not running".to_string() }
+    ));
     let mut pdir = dir.join("projects");
     fs::create_dir_all(&pdir)?;
     for p in tf_core::list_projects().unwrap_or_default() {
@@ -208,10 +237,18 @@ pub fn bundle(since: &str, push: bool, out_dir: Option<PathBuf>) -> Result<()> {
     let list = collect(&inner, &recs, since)?;
     let dest_dir = out_dir.unwrap_or_else(|| {
         let d = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("Desktop");
-        if d.is_dir() { d } else { home() }
+        if d.is_dir() {
+            d
+        } else {
+            home()
+        }
     });
     let archive = dest_dir.join(format!("{name}.tar.gz"));
-    let st = Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&tmp).arg(&name).status().context("failed to run tar")?;
+    let st = RealProcs
+        .status_with("tar".as_ref(), &mut |c| {
+            c.arg("-czf").arg(&archive).arg("-C").arg(&tmp).arg(&name);
+        })
+        .context("failed to run tar")?;
     let _ = fs::remove_dir_all(&tmp);
     if !st.success() {
         bail!("tar failed");
@@ -254,7 +291,19 @@ mod tests {
     use super::*;
 
     fn rec(id: &str, parent: Option<&str>, op: &str, ms: u64) -> Rec {
-        Rec { ts: 1_000, proc_: "cli".into(), op: op.into(), id: id.into(), parent: parent.map(Into::into), task: Some("T-1".into()), prog: None, repo: None, src: None, ms, res: "ok".into() }
+        Rec {
+            ts: 1_000,
+            proc_: "cli".into(),
+            op: op.into(),
+            id: id.into(),
+            parent: parent.map(Into::into),
+            task: Some("T-1".into()),
+            prog: None,
+            repo: None,
+            src: None,
+            ms,
+            res: "ok".into(),
+        }
     }
 
     #[test]
@@ -266,7 +315,12 @@ mod tests {
 
     #[test]
     fn accept_tree_shows_the_slow_child() {
-        let recs = vec![rec("a", None, "accept", 3000), rec("b", Some("a"), "status.change", 20), rec("c", Some("a"), "cleanup", 2900), rec("d", Some("c"), "git.worktree", 2800)];
+        let recs = vec![
+            rec("a", None, "accept", 3000),
+            rec("b", Some("a"), "status.change", 20),
+            rec("c", Some("a"), "cleanup", 2900),
+            rec("d", Some("c"), "git.worktree", 2800),
+        ];
         let out = render(&recs, 0, Some("accept"));
         assert!(out.contains("Tree of the slowest accept"), "{out}");
         assert!(out.contains("git.worktree") && out.contains("93%"), "{out}");

@@ -169,6 +169,10 @@ When all subtasks are done (or the task cannot be done):
 - **Refresh first**: `git fetch`; if `origin/<base>` moved, rebase the task branch onto it,
   re-run the tests, then push. The PR must target the base: `gh pr create --base <base>` (the
   repo's default branch when the card has no base).
+- **Before opening a PR** run `cargo fmt`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
+  (Rust projects with CI on pull requests); fix what they report. After opening it, wait for the CI check
+  to be green (`gh pr checks <n> --watch`) before moving the task to Review. If CI stays red for a reason you
+  cannot fix, say so in Summary.
 - **Open a PR** (built in; PROJECT.md `pr`, default `on`). If the task changed files in a git repo
   that has a remote and `pr` is not `off`: commit on a branch `t-N-<slug>` made from the base
   branch (`base:`, else the default branch), push it, open a PR (`gh pr create`), and put the PR link in Summary (Changed). If nothing
@@ -215,6 +219,8 @@ You then drive the human's own Chrome (Claude in Chrome, tools `mcp__claude-in-c
 - Do the browser steps yourself: subagents only see the browser tools through ToolSearch, which is off for them by default.
 - A login page, a 2FA prompt, a CAPTCHA, or a permission dialog of the extension: stop, `tf mv <ID> impediment --note "…"`. Never enter credentials.
 If your prompt's "Turned off" line lists `browser (Claude in Chrome)` and the task needs a browser: `tf ask <ID> "Turn on browser: chrome for this task: <why>, sites: <list>"` and stop. You cannot turn it on yourself.
+
+**Your account has no Chrome, but the task needs the browser** (the Account line says Claude in Chrome is not available, e.g. a token account): hand the task to a Chrome account. Use it only when the browser is really needed, never for work you can do without it. First write the hand-off: `tf section <ID> Hand-off "…"` with what is done, the branch and commits, what is left, and what the browser is for (which sites). Then run `tf need-chrome <ID> "<why, which sites>"` and end your run at once. tf starts a new lead (a new session, not this one) on a Chrome account with your hand-off in its prompt; if the browser is not allowed for the task yet, the task goes to Needs input first. On a Chrome account the command answers "already on a Chrome account": use `tf ask` instead.
 
 ## Impediments: the environment, not the task
 

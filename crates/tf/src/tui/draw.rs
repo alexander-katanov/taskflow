@@ -1,3 +1,6 @@
+// No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
+#![deny(clippy::disallowed_methods)]
+
 use super::*;
 
 impl App {
@@ -51,9 +54,15 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let [mut main, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         self.banner_area = Rect::default();
-        if let Some(t) = crate::restart::banner_text(&self.outdated, &self.skipped_busy, self.tui_old.as_deref()).filter(|_| main.height > 4) {
+        if let Some(t) =
+            crate::restart::banner_text(&self.outdated, &self.skipped_busy, self.tui_old.as_deref()).filter(|_| main.height > 4)
+        {
             let [b, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
-            f.render_widget(Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Yellow))).style(Style::new().bg(Color::Yellow)), b);
+            f.render_widget(
+                Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Yellow)))
+                    .style(Style::new().bg(Color::Yellow)),
+                b,
+            );
             self.banner_area = b;
             main = rest;
         }
@@ -61,13 +70,18 @@ impl App {
         if let Some(r) = self.update.clone().filter(|_| main.height > 4) {
             let t = crate::update::banner_text(&r, crate::update::current());
             let [b, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
-            f.render_widget(Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Cyan))).style(Style::new().bg(Color::Cyan)), b);
+            f.render_widget(
+                Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Cyan)))
+                    .style(Style::new().bg(Color::Cyan)),
+                b,
+            );
             self.update_area = b;
             main = rest;
         }
-        let left_w = 38.min(main.width / 2);
+        self.main_area = main;
+        let left_w = self.sizes.left_width(main.width);
         let [left, right] = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(10)]).areas(main);
-        let sp_h = (self.spaces.len() as u16 + 2).clamp(3, 12.max(left.height / 3));
+        let sp_h = self.sizes.spaces_height(left.height, self.spaces.len());
         let [sp, tasks] = Layout::vertical([Constraint::Length(sp_h), Constraint::Min(3)]).areas(left);
 
         self.spaces_area = sp;
@@ -82,30 +96,25 @@ impl App {
             View::Dispatcher => self.draw_dispatcher(f, right),
         }
         self.right = right;
+        self.paint_drag_border(f);
         self.draw_footer(f, foot);
-        if self.settings.is_some() {
-            self.draw_settings(f, main);
-        }
-        if self.tools.is_some() {
-            self.draw_tools(f, main);
-        }
-        if self.form.is_some() {
-            self.draw_form(f, main);
-        }
-        if self.input.is_some() {
-            self.draw_input(f, main);
-        }
-        if let Some(p) = self.picker.as_mut() {
-            p.draw(f, main);
-        }
-        if self.disp_pick.is_some() {
-            self.draw_disp_pick(f, main);
-        }
-        if self.help.is_some() {
-            self.draw_help(f, f.area());
-        }
-        if self.update_info {
-            self.draw_update_info(f, f.area());
+        for i in 0..self.overlays.len() {
+            match self.overlays[i].kind() {
+                OverlayKind::Help => self.draw_help(f, f.area()),
+                OverlayKind::UpdateInfo => self.draw_update_info(f, f.area()),
+                OverlayKind::Input => self.draw_input(f, main),
+                OverlayKind::Settings => self.draw_settings(f, main),
+                OverlayKind::Tools => self.draw_tools(f, main),
+                OverlayKind::Form => self.draw_form(f, main),
+                OverlayKind::DispPick => self.draw_disp_pick(f, main),
+                // drawn inside the dispatcher pane
+                OverlayKind::DispSearch => {}
+                OverlayKind::Picker => {
+                    if let Some(p) = self.picker_mut() {
+                        p.draw(f, main);
+                    }
+                }
+            }
         }
         scrub(f.buffer_mut());
     }
@@ -113,8 +122,8 @@ impl App {
     /// The `U` page: what is new and how to install it.
     pub(super) fn draw_update_info(&self, f: &mut Frame, area: Rect) {
         f.render_widget(Clear, area);
-        let lines: Vec<Line> = match crate::update::available() {
-            Some(r) => crate::update::info_lines(&r, crate::update::current()).into_iter().map(Line::from).collect(),
+        let lines: Vec<Line> = match &self.io.update_lines {
+            Some(l) => l.iter().cloned().map(Line::from).collect(),
             None => vec![Line::from("no newer release is known")],
         };
         let block = Block::bordered()
@@ -126,7 +135,7 @@ impl App {
 
     /// The full-screen `?` page: every key by context, from the keymap table.
     pub(super) fn draw_help(&self, f: &mut Frame, area: Rect) {
-        let top = self.help.unwrap_or(0);
+        let top = self.help().unwrap_or(0);
         f.render_widget(Clear, area);
         let lines: Vec<Line> = keymap::help_lines()
             .into_iter()
@@ -144,8 +153,15 @@ impl App {
     }
 
     pub(super) fn draw_spaces(&mut self, f: &mut Frame, area: Rect) {
-        let d = if self.daemon_on { Span::styled(" dispatcher on ", Style::new().fg(Color::Green)) } else { Span::styled(" dispatcher off ", Style::new().fg(Color::Red)) };
-        let block = Block::bordered().border_type(BorderType::Rounded).title(Line::from(vec![Span::raw(" spaces "), Span::styled(ADD_BTN, Style::new().fg(Color::Green).bold()), Span::raw(" ")])).title_top(Line::from(d).right_aligned());
+        let d = if self.daemon_on {
+            Span::styled(" dispatcher on ", Style::new().fg(Color::Green))
+        } else {
+            Span::styled(" dispatcher off ", Style::new().fg(Color::Red))
+        };
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .title(Line::from(vec![Span::raw(" spaces "), Span::styled(ADD_BTN, Style::new().fg(Color::Green).bold()), Span::raw(" ")]))
+            .title_top(Line::from(d).right_aligned());
         let w = area.width.saturating_sub(2) as usize;
         let lines: Vec<Line> = if self.spaces.is_empty() {
             vec![Line::from("no projects: press i or click [+]").dim()]
@@ -175,9 +191,9 @@ impl App {
         let title = self
             .tracker
             .as_ref()
-            .map(|t| {
-                let (_, u) = crate::usage::project_usage(&t.project.runs_dir());
-                if u.is_empty() { format!(" {} ", t.project.name) } else { format!(" {} · ≈ {} ", t.project.name, u.label()) }
+            .map(|t| match self.io.usage.as_ref().filter(|u| u.0 == t.project.name && !u.1.is_empty()) {
+                None => format!(" {} ", t.project.name),
+                Some((_, l)) => format!(" {} · ≈ {l} ", t.project.name),
             })
             .unwrap_or_else(|| " tasks ".into());
         let block = Block::bordered().border_type(BorderType::Rounded).title(title);
@@ -199,17 +215,20 @@ impl App {
                     Span::styled(format!("  {key}"), Style::new().fg(Color::DarkGray)),
                 ])),
                 Row::Dispatcher => ListItem::new(dispatcher_line(w, self.disp_dot())),
-                Row::Session(n) => ListItem::new(session_line_on(n, w, self.has_unseen(&t.project.name, n), self.is_live(&t.project.name, n), session::account_label(&t.project.name, n, &self.accounts.0).as_deref())),
+                Row::Session(n) => ListItem::new(session_line_on(
+                    n,
+                    w,
+                    self.has_unseen(&t.project.name, n),
+                    self.is_live(&t.project.name, n),
+                    self.io.acct_labels.get(n).map(String::as_str),
+                )),
                 Row::Task(id) => match t.get(id) {
-                    Ok(c) => ListItem::new(task_line(t, c, !self.is_seen(t, c))),
+                    Ok(c) => ListItem::new(task_line(t, c, self.io.task_views.get(id), !self.is_seen(t, c))),
                     Err(_) => ListItem::new(id.clone()),
                 },
             })
             .collect();
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(Style::new().reversed())
-            .highlight_symbol("");
+        let list = List::new(items).block(block).highlight_style(Style::new().reversed()).highlight_symbol("");
         let off = list_offset(&self.rows, self.list.selected(), self.list.offset(), area.height.saturating_sub(2) as usize);
         *self.list.offset_mut() = off;
         f.render_stateful_widget(list, area, &mut self.list);
@@ -230,18 +249,16 @@ impl App {
             f.render_widget(Paragraph::new(hint).dim().block(block), area);
             return;
         };
-        let title = Line::from(vec![
-            Span::styled(format!(" {} ", c.id()), Style::new().bold()),
-            Span::raw(format!("{} ", c.title())),
-        ]);
+        let title = Line::from(vec![Span::styled(format!(" {} ", c.id()), Style::new().bold()), Span::raw(format!("{} ", c.title()))]);
         let block = block.title(title);
         let inner = block.inner(area);
-        let lines = card_lines(t, c, inner.width as usize);
+        let io = self.io.card.as_ref().filter(|(i, _)| *i == c.id()).map(|(_, x)| x.clone()).unwrap_or_default();
+        let lines = card_lines(t, c, inner.width as usize, &io);
         let has_author = c.front.get("created_by").is_some_and(|v| !v.trim().is_empty());
         let lines_first_width = lines.first().map(|l| l.width()).unwrap_or(0);
         f.render_widget(block, area);
         // what the task waits for from you stays on top, whatever the scroll
-        let pending = match self.input.as_ref().map(|i| (&i.kind, &i.prompt)) {
+        let pending = match self.input().map(|i| (&i.kind, &i.prompt)) {
             Some((InputKind::Confirm(id, Action::Accept | Action::AcceptDone), q)) if *id == c.id() => {
                 let loud = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
                 Some((Color::Yellow, vec![Line::styled(format!(" ? {q} "), loud)]))
@@ -275,38 +292,32 @@ impl App {
 
     pub(super) fn draw_log(&mut self, f: &mut Frame, area: Rect) {
         let block = Block::bordered().border_type(BorderType::Rounded);
-        let Some(t) = &self.tracker else { return };
+        if self.tracker.is_none() {
+            return;
+        }
         let Some(id) = self.sel.clone() else {
             f.render_widget(block, area);
             return;
         };
-        let last = run::last_run(t, &id);
-        let live = run::running_lead(t, &id).is_some();
-        let title = match &last {
+        let (runs, live) = self.io.log;
+        let title = match runs {
             None => format!(" {id} log: no runs yet "),
-            Some((_, n)) => format!(" {id} log · run {n}{} ", if live { " · ▶ live" } else { "" }),
+            Some(n) => format!(" {id} log · run {n}{} ", if live { " · ▶ live" } else { "" }),
         };
-        // re-parse only when the log grew
-        if let Some((path, _)) = &last {
-            let size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            let fresh = self.log_cache.as_ref().is_some_and(|(p, sz, _)| p == path && *sz == size);
-            if !fresh {
-                self.log_cache = Some((path.clone(), size, run::run_entries(path)));
-            }
-        } else {
-            self.log_cache = None;
-        }
         let empty = vec![];
         let lines = self.log_cache.as_ref().map(|c| &c.2).unwrap_or(&empty);
         let h = area.height.saturating_sub(2);
         let w = lines.iter().map(|(_, a, _)| a.chars().count()).max().unwrap_or(4);
         let width = area.width.saturating_sub(2) as usize;
         let styled: Vec<Line> = lines.iter().flat_map(|(ts, a, l)| log_lines(ts, a, l, w, width)).collect();
-        self.wrap_cont = lines.iter().flat_map(|(ts, a, l)| {
-            let indent = (ts.chars().count() + 1 + w + 1) as u16;
-            let n = log_lines(ts, a, l, w, width).len();
-            (0..n).map(move |i| (i > 0).then_some((indent, " ")))
-        }).collect();
+        self.wrap_cont = lines
+            .iter()
+            .flat_map(|(ts, a, l)| {
+                let indent = (ts.chars().count() + 1 + w + 1) as u16;
+                let n = log_lines(ts, a, l, w, width).len();
+                (0..n).map(move |i| (i > 0).then_some((indent, " ")))
+            })
+            .collect();
         self.pane_lines = styled.len();
         self.pane_height = h;
         // a selection pins the scroll: new lines must not move it
@@ -385,7 +396,7 @@ impl App {
     }
 
     pub(super) fn draw_input(&self, f: &mut Frame, area: Rect) {
-        let Some(inp) = &self.input else { return };
+        let Some(inp) = self.input() else { return };
         let w = area.width.saturating_sub(8).min(100);
         let confirm = matches!(inp.kind, InputKind::Confirm(..));
         if let InputKind::Pick(st) = &inp.kind {
@@ -400,12 +411,18 @@ impl App {
                 .border_style(Style::new().fg(Color::Yellow))
                 .title(format!(" {} ", one_line(&inp.prompt, (w as usize).saturating_sub(4))))
                 .title_bottom(Line::from(" up/down pick · enter ok · esc cancel ").dim());
-            let lines: Vec<Line> = p
-                .labels
-                .iter()
-                .enumerate()
-                .map(|(i, t)| if i == p.sel { Line::styled(format!("> {t}"), Style::new().fg(Color::Cyan)) } else { Line::from(format!("  {t}")) })
-                .collect();
+            let lines: Vec<Line> =
+                p.labels
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        if i == p.sel {
+                            Line::styled(format!("> {t}"), Style::new().fg(Color::Cyan))
+                        } else {
+                            Line::from(format!("  {t}"))
+                        }
+                    })
+                    .collect();
             f.render_widget(Paragraph::new(lines).block(block), r);
             return;
         }
@@ -501,13 +518,12 @@ fn level_color(l: crate::phase::Level) -> Color {
 }
 
 /// One row in the task list.
-pub(super) fn task_line<'a>(t: &Tracker, c: &Card, unseen: bool) -> Line<'a> {
+pub(super) fn task_line<'a>(t: &Tracker, c: &Card, view: Option<&crate::phase::View>, unseen: bool) -> Line<'a> {
     let st = c.status();
     let delivery_failed = st == "done" && c.front.get("delivered").as_deref() == Some("failed");
     let (icon, color) = if delivery_failed { ("⚠", Color::Red) } else { (model::icon(&st), status_color(&st)) };
-    let view = crate::phase::view(t, c);
-    let icon = view.as_ref().map(|v| v.icon).unwrap_or(icon);
-    let (icon, color) = match view.as_ref().map(|v| v.level) {
+    let icon = view.map(|v| v.icon).unwrap_or(icon);
+    let (icon, color) = match view.map(|v| v.level) {
         Some(crate::phase::Level::Warn) => (icon, Color::Yellow),
         _ => (icon, color),
     };
@@ -546,7 +562,6 @@ pub(super) fn task_line<'a>(t: &Tracker, c: &Card, unseen: bool) -> Line<'a> {
     spans.push(Span::styled(c.title(), title));
     Line::from(spans)
 }
-
 
 /// First visible project of the spaces panel: the current one always stays in view.
 pub(super) fn spaces_window(cur: usize, off: usize, len: usize, height: usize) -> usize {

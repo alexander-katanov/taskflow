@@ -19,11 +19,23 @@ pub(super) struct Picker {
     pub(super) list: ListState,
     /// folders that already are projects
     pub(super) known: Vec<std::path::PathBuf>,
+    /// `dir` and its entries that hold a .git (probed by load(), not while drawing)
+    pub(super) here_git: bool,
+    pub(super) git: std::collections::HashSet<String>,
 }
 
 impl Picker {
     pub(super) fn new(dir: std::path::PathBuf, known: Vec<std::path::PathBuf>) -> Picker {
-        let mut p = Picker { dir, entries: vec![], filter: String::new(), sel: 0, list: ListState::default(), known };
+        let mut p = Picker {
+            dir,
+            entries: vec![],
+            filter: String::new(),
+            sel: 0,
+            list: ListState::default(),
+            known,
+            here_git: false,
+            git: Default::default(),
+        };
         p.load();
         p
     }
@@ -40,6 +52,8 @@ impl Picker {
             })
             .unwrap_or_default();
         v.sort_by_key(|n| n.to_lowercase());
+        self.here_git = self.dir.join(".git").exists();
+        self.git = v.iter().filter(|n| self.dir.join(n.as_str()).join(".git").exists()).cloned().collect();
         self.entries = v;
     }
 
@@ -53,10 +67,7 @@ impl Picker {
         self.filter.clear();
         self.load();
         // coming back up: keep the folder we came from selected
-        self.sel = select
-            .and_then(|s| self.visible().iter().position(|n| **n == s))
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        self.sel = select.and_then(|s| self.visible().iter().position(|n| **n == s)).map(|i| i + 1).unwrap_or(0);
     }
 
     pub(super) fn up(&mut self) {
@@ -109,6 +120,7 @@ impl Picker {
         PickerResult::Stay
     }
 
+    #[deny(clippy::disallowed_methods)] // draw code: no file or process access (clippy.toml)
     pub(super) fn draw(&mut self, f: &mut Frame, area: Rect) {
         let w = area.width.saturating_sub(8).min(90);
         let h = area.height.saturating_sub(4).min(30);
@@ -125,24 +137,27 @@ impl Picker {
         let filter = if self.filter.is_empty() { String::new() } else { format!("   filter: {}▏", self.filter) };
         f.render_widget(
             Paragraph::new(vec![
-                Line::from(vec![Span::styled(self.dir.display().to_string(), Style::new().bold()), Span::styled(filter, Style::new().fg(Color::Yellow))]),
+                Line::from(vec![
+                    Span::styled(self.dir.display().to_string(), Style::new().bold()),
+                    Span::styled(filter, Style::new().fg(Color::Yellow)),
+                ]),
                 Line::raw(""),
             ]),
             head,
         );
-        let here_known = self.known.iter().any(|k| *k == self.dir);
+        let here_known = self.known.contains(&self.dir);
         let mut items = vec![ListItem::new(Line::from(vec![
             Span::styled("✓ use this folder", Style::new().fg(Color::Green).bold()),
             Span::styled(if here_known { "   (already a project)" } else { "" }, Style::new().fg(Color::DarkGray)),
-            Span::styled(if self.dir.join(".git").exists() { "   git" } else { "" }, Style::new().fg(Color::DarkGray)),
+            Span::styled(if self.here_git { "   git" } else { "" }, Style::new().fg(Color::DarkGray)),
         ]))];
         for n in self.visible() {
             let p = self.dir.join(n.as_str());
             let mut spans = vec![Span::raw(format!("{n}/"))];
-            if p.join(".git").exists() {
+            if self.git.contains(n.as_str()) {
                 spans.push(Span::styled("  git", Style::new().fg(Color::DarkGray)));
             }
-            if self.known.iter().any(|k| *k == p) {
+            if self.known.contains(&p) {
                 spans.push(Span::styled("  project", Style::new().fg(Color::Cyan)));
             }
             items.push(ListItem::new(Line::from(spans)));

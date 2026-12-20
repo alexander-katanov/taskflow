@@ -31,7 +31,11 @@ pub fn detect(project: &str, env: &dyn Fn(&str) -> Option<String>, cwd: Option<&
         }
     }
     if let Some(id) = claude_id {
-        let name = cwd.and_then(|c| c.file_name()).map(|n| n.to_string_lossy().to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| "claude".into());
+        let name = cwd
+            .and_then(|c| c.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| "claude".into());
         return Origin { created_by: with_id(project, &name, Some(id)), author: Some(format!("claude({name})")) };
     }
     match tty {

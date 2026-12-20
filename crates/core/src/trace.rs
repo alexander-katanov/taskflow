@@ -3,6 +3,7 @@
 //! A line holds the time, process, operation, task id, duration, result, and for external commands
 //! only the program + subcommand and the repo folder name. Never arguments, prompts, card text or
 //! secrets. Off with `TF_TRACE=off`. Capped: files older than 7 days go, and the folder stays under 20 MB.
+#![allow(clippy::disallowed_methods)] // tracing stamps events with the real clock
 use crate::store::home;
 use chrono::{Local, TimeZone};
 use serde_json::{json, Value};
@@ -111,7 +112,21 @@ pub fn span(op: &str) -> Span {
     if on {
         STACK.with(|s| s.borrow_mut().push(id.clone()));
     }
-    Span { id, parent, op: op.into(), task: None, prog: None, repo: None, src: None, res: "ok", start: Instant::now(), ts: Local::now().timestamp_millis(), on, labelled: false, min_ms: 0 }
+    Span {
+        id,
+        parent,
+        op: op.into(),
+        task: None,
+        prog: None,
+        repo: None,
+        src: None,
+        res: "ok",
+        start: Instant::now(),
+        ts: Local::now().timestamp_millis(),
+        on,
+        labelled: false,
+        min_ms: 0,
+    }
 }
 
 /// A span for an external command: `git fetch` in repo folder `dir`. Only the program and the
@@ -227,7 +242,7 @@ fn write_line(line: &str) {
         return;
     }
     let n = WRITES.fetch_add(1, Ordering::Relaxed);
-    if n % 200 == 0 {
+    if n.is_multiple_of(200) {
         prune(&dir, KEEP_DAYS, CAP_BYTES, &Local::now().format("%Y-%m-%d").to_string());
     }
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(day_file(&dir)) {
@@ -289,7 +304,19 @@ impl Rec {
     pub fn parse(line: &str) -> Option<Rec> {
         let v: Value = serde_json::from_str(line).ok()?;
         let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_string);
-        Some(Rec { ts: v.get("ts")?.as_i64()?, proc_: s("proc")?, op: s("op")?, id: s("id")?, parent: s("parent"), task: s("task"), prog: s("prog"), repo: s("repo"), src: s("src"), ms: v.get("ms")?.as_u64()?, res: s("res").unwrap_or_default() })
+        Some(Rec {
+            ts: v.get("ts")?.as_i64()?,
+            proc_: s("proc")?,
+            op: s("op")?,
+            id: s("id")?,
+            parent: s("parent"),
+            task: s("task"),
+            prog: s("prog"),
+            repo: s("repo"),
+            src: s("src"),
+            ms: v.get("ms")?.as_u64()?,
+            res: s("res").unwrap_or_default(),
+        })
     }
     pub fn when(&self) -> String {
         Local.timestamp_millis_opt(self.ts).single().map(|t| t.format("%m-%d %H:%M:%S").to_string()).unwrap_or_default()
@@ -300,7 +327,13 @@ impl Rec {
 pub fn read_since(dir: &Path, since_ms: i64) -> Vec<Rec> {
     let cut = Local::now().timestamp_millis() - since_ms;
     let mut out = vec![];
-    let mut names: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "jsonl")).collect();
+    let mut names: Vec<PathBuf> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "jsonl"))
+        .collect();
     names.sort();
     for p in names {
         for l in fs::read_to_string(p).unwrap_or_default().lines() {

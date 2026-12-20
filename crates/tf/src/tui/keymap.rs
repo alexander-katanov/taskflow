@@ -121,6 +121,7 @@ pub(super) const KEYS: &[Key] = &[
     key(Board, "c / ctrl+]", "c", "main session", "show / hide the main session (an interactive claude)"),
     key(Board, "q / ctrl+c", "q", "quit", "leave tf").empty(2),
     key(Board, "U", "U", "update", "when the top banner says a newer tf is out: how to update (x there: don't show that version again)"),
+    key(Board, "mouse drag on a border", "", "resize", "drag the border of the left column, or between spaces and tasks, to resize; double-click it for the automatic size; sizes are kept in ~/.taskflow/tui-layout"),
     key(Board, "?", "?", "keys", "this page"),
     // ---- task (selected)
     key(Task, "l", "l", "log", "the lead's log of this task / back to the card").bar(7),
@@ -311,7 +312,10 @@ mod tests {
         }
         let b = bar(s, 80);
         for (k, l) in &b[..b.len() - 1] {
-            let e = KEYS.iter().find(|e| e.keys == *k && (e.label == *l || *l == "card")).unwrap_or_else(|| panic!("{name}: {k} {l} not in the table"));
+            let e = KEYS
+                .iter()
+                .find(|e| e.keys == *k && (e.label == *l || *l == "card"))
+                .unwrap_or_else(|| panic!("{name}: {k} {l} not in the table"));
             assert!(!e.button, "{name}: {k} has an on-screen button");
             assert!(ctxs.contains(&e.ctx), "{name}: {k} is not a key of this context");
         }
@@ -329,7 +333,7 @@ mod tests {
         assert!(check_bar("done+delivery", &BarState { delivery_failed: true, ..st("done") }, &task).contains(&"p"));
         assert!(!check_bar("done", &st("done"), &task).contains(&"p"));
         let log = BarState { log: true, ..st("in_progress") };
-        assert!(bar(&log, 80).iter().any(|e| *e == ("l", "card")));
+        assert!(bar(&log, 80).contains(&("l", "card")));
         // sessions list: no button keys (new / close / rename...), adopt only on the main row
         let extra = BarState { session: Some(false), ..st("") };
         let main = BarState { session: Some(true), ..st("") };
@@ -361,7 +365,12 @@ mod tests {
         assert!(public.contains("press `?`"), "public/README.md should point to the ? page");
         // the keys listed in the public table exist in the keymap
         let all = table(&[Board, Task, Sessions, MainRow]);
-        let sect = public.split("Keys in the TUI that matter most:").nth(1).unwrap_or("").lines().take_while(|l| l.starts_with('|') || l.trim().is_empty());
+        let sect = public
+            .split("Keys in the TUI that matter most:")
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .take_while(|l| l.starts_with('|') || l.trim().is_empty());
         for row in sect.filter(|l| l.starts_with("| `")) {
             let first = row.split('|').nth(1).unwrap_or("");
             for tok in first.split('`').skip(1).step_by(2) {

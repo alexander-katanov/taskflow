@@ -76,8 +76,7 @@ pub fn resolve(project: &Front, role: &str) -> RoleOff {
 
 /// The lead's off list without the protected tools, plus the ones that were ignored.
 pub fn lead_effective(off: &RoleOff) -> (Vec<String>, Vec<String>) {
-    let (bad, ok): (Vec<String>, Vec<String>) =
-        off.tools.iter().cloned().partition(|t| LEAD_PROTECTED.contains(&t.as_str()));
+    let (bad, ok): (Vec<String>, Vec<String>) = off.tools.iter().cloned().partition(|t| LEAD_PROTECTED.contains(&t.as_str()));
     (ok, bad)
 }
 
@@ -147,9 +146,7 @@ pub fn known_items(runs_root: &Path) -> (Vec<String>, Vec<String>) {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else { continue };
         if v["type"] == "system" && v["subtype"] == "init" {
             let names = |k: &str| -> Vec<String> {
-                v[k].as_array()
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
-                    .unwrap_or_default()
+                v[k].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default()
             };
             return (names("tools"), names("skills"));
         }
