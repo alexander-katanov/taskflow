@@ -167,8 +167,11 @@ impl App {
             MouseEventKind::Up(MouseButton::Left) if self.sess_sel.is_some() => {
                 let (a, b, back) = self.sess_sel.unwrap();
                 if a == b || back != self.screen.screen().scrollback() {
-                    // a plain click: no selection
+                    // no selection; a plain click goes to claude
                     self.clear_sess_sel();
+                    if a == b {
+                        self.session_click(a);
+                    }
                 } else {
                     self.sess_sel_text = screen_text(self.screen.screen(), a, b);
                     copy_to_clipboard(&self.sess_sel_text);
@@ -224,8 +227,8 @@ impl App {
     }
 
     /// Does a left press at this event start a selection in the session pane? Always, also when
-    /// claude asked for mouse reporting: tf never forwards clicks or drags to claude (only the
-    /// wheel), so a plain drag would otherwise do nothing.
+    /// claude asked for mouse reporting: a drag selects and is never forwarded, a click without a
+    /// drag goes to claude on release (`session_click`).
     pub(super) fn sess_selects(&self, m: &MouseEvent) -> bool {
         let a = self.sess_area;
         let inside = m.column >= a.x && m.column < a.right() && m.row >= a.y && m.row < a.bottom();
@@ -305,6 +308,19 @@ impl App {
         let b = wheel_bytes(up, m.column.saturating_sub(a.x) + 1, m.row.saturating_sub(a.y) + 1, scr.mouse_protocol_encoding());
         if let Some(a) = self.sess.as_mut() {
             a.input(&b);
+        }
+    }
+
+    /// A left click (no drag) on the 0-based cell `(x, y)` of the session: sent to claude when it
+    /// asked for the mouse. Not while scrolled back: the cell shown is not the one on its screen.
+    fn session_click(&mut self, (x, y): (u16, u16)) {
+        let scr = self.screen.screen();
+        if scr.scrollback() != 0 {
+            return;
+        }
+        let b = click_bytes(x + 1, y + 1, scr.mouse_protocol_mode(), scr.mouse_protocol_encoding());
+        if let (false, Some(s)) = (b.is_empty(), self.sess.as_mut()) {
+            s.input(&b);
         }
     }
 

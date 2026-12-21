@@ -184,3 +184,123 @@ impl Git for FakeGit {
         self.answers.get(&key).cloned().ok_or_else(|| anyhow::anyhow!("git {key}: no such answer"))
     }
 }
+
+/// In-memory keychain.
+#[derive(Default)]
+pub struct FakeSecrets {
+    pub map: RefCell<HashMap<String, String>>,
+}
+
+impl super::secrets::Secrets for FakeSecrets {
+    fn get(&self, service: &str) -> Result<Option<String>> {
+        Ok(self.map.borrow().get(service).cloned())
+    }
+    fn set(&self, service: &str, value: &str) -> Result<()> {
+        self.map.borrow_mut().insert(service.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, service: &str) -> Result<()> {
+        self.map.borrow_mut().remove(service);
+        Ok(())
+    }
+}
+
+/// "Encryption" that copies the file; records recipients and identities used.
+#[derive(Default)]
+pub struct FakeAge {
+    pub calls: RefCell<Vec<String>>,
+}
+
+impl super::age::Age for FakeAge {
+    fn keygen(&self) -> Result<(String, String)> {
+        Ok(("AGE-SECRET-KEY-FAKE".into(), "age1fake".into()))
+    }
+    fn recipient_of(&self, identity: &str) -> Result<String> {
+        if identity.starts_with("AGE-SECRET-KEY-") {
+            Ok("age1fake".into())
+        } else {
+            Err(anyhow::anyhow!("not a valid age key"))
+        }
+    }
+    fn encrypt(&self, recipient: &str, input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+        self.calls.borrow_mut().push(format!("encrypt {recipient}"));
+        std::fs::copy(input, output)?;
+        Ok(())
+    }
+    fn decrypt(&self, identity: &str, input: &std::path::Path, output: &std::path::Path) -> Result<()> {
+        self.calls.borrow_mut().push(format!("decrypt {identity}"));
+        std::fs::copy(input, output)?;
+        Ok(())
+    }
+}
+
+/// Records tar calls; `create` writes the joined file list as the "archive".
+#[derive(Default)]
+pub struct FakeTar {
+    pub calls: RefCell<Vec<String>>,
+}
+
+impl super::tar::Tar for FakeTar {
+    fn create(&self, _home: &std::path::Path, files: &[String], out: &std::path::Path) -> Result<()> {
+        self.calls.borrow_mut().push(format!("create {}", files.join(",")));
+        std::fs::write(out, files.join("\n"))?;
+        Ok(())
+    }
+    fn extract(&self, _archive: &std::path::Path, dest: &std::path::Path) -> Result<()> {
+        self.calls.borrow_mut().push(format!("extract {}", dest.display()));
+        Ok(())
+    }
+}
+
+/// Canned hub: uploads are stored by name; `fail` makes every call return that error.
+#[derive(Default)]
+pub struct FakeHub {
+    pub machine: String,
+    pub fail: Option<String>,
+    pub stored: RefCell<Vec<(super::hub::BackupMeta, Vec<u8>)>>,
+    pub traces: RefCell<Vec<(super::hub::BackupMeta, Vec<u8>)>>,
+}
+
+impl FakeHub {
+    fn check(&self) -> Result<()> {
+        match &self.fail {
+            Some(m) => Err(anyhow::anyhow!("{m}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl super::hub::Hub for FakeHub {
+    fn health(&self, _url: &str) -> Result<()> {
+        self.check()
+    }
+    fn whoami(&self, _url: &str, _token: &str) -> Result<String> {
+        self.check()?;
+        Ok(self.machine.clone())
+    }
+    fn upload(&self, _u: &str, _t: &str, name: &str, file: &std::path::Path, sha256: &str) -> Result<super::hub::BackupMeta> {
+        self.check()?;
+        let bytes = std::fs::read(file)?;
+        let meta = super::hub::BackupMeta { name: name.into(), size: bytes.len() as u64, sha256: sha256.into(), created_at: 0 };
+        self.stored.borrow_mut().push((meta.clone(), bytes));
+        Ok(meta)
+    }
+    fn upload_trace(&self, _u: &str, _t: &str, name: &str, file: &std::path::Path, sha256: &str) -> Result<super::hub::BackupMeta> {
+        self.check()?;
+        let bytes = std::fs::read(file)?;
+        let meta = super::hub::BackupMeta { name: name.into(), size: bytes.len() as u64, sha256: sha256.into(), created_at: 0 };
+        self.traces.borrow_mut().push((meta.clone(), bytes));
+        Ok(meta)
+    }
+    fn list(&self, _u: &str, _t: &str) -> Result<Vec<super::hub::BackupMeta>> {
+        self.check()?;
+        Ok(self.stored.borrow().iter().map(|(m, _)| m.clone()).collect())
+    }
+    fn download(&self, _u: &str, _t: &str, name: &str, out: &std::path::Path) -> Result<()> {
+        self.check()?;
+        let s = self.stored.borrow();
+        let (_, b) = s.iter().find(|(m, _)| m.name == name).ok_or_else(|| anyhow::anyhow!("hub 404 not_found"))?;
+        std::fs::write(out, b)?;
+        Ok(())
+    }
+}

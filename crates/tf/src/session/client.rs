@@ -169,6 +169,13 @@ impl Attached {
         Ok(Attached { project: project.to_string(), name: name.to_string(), w: c, rx })
     }
 
+    /// An attachment to nothing; the returned stream gets what tf sends to the server.
+    #[cfg(test)]
+    pub fn fake() -> (Attached, UnixStream) {
+        let (w, server) = UnixStream::pair().unwrap();
+        (Attached { project: "p".into(), name: MAIN.into(), w, rx: mpsc::channel().1 }, server)
+    }
+
     pub fn input(&mut self, b: &[u8]) {
         let _ = send(&mut self.w, b'I', b);
     }

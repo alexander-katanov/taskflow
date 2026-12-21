@@ -1101,6 +1101,31 @@ pub(super) fn wheel_bytes(up: bool, col: u16, row: u16, enc: vt100::MouseProtoco
     }
 }
 
+/// A left press and release as the mouse reports claude asked for (1-based cell inside its
+/// screen). Empty when it didn't ask, or when the old encoding can't express the cell.
+pub(super) fn click_bytes(col: u16, row: u16, mode: vt100::MouseProtocolMode, enc: vt100::MouseProtocolEncoding) -> Vec<u8> {
+    use vt100::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
+    if mode == Mode::None {
+        return vec![];
+    }
+    let release = mode != Mode::Press;
+    if enc == Enc::Sgr {
+        let up = if release { format!("\x1b[<0;{col};{row}m") } else { String::new() };
+        return format!("\x1b[<0;{col};{row}M{up}").into_bytes();
+    }
+    // one byte per coordinate; from 96 on the UTF-8 variant differs
+    let max = if enc == Enc::Utf8 { 95 } else { 223 };
+    if col > max || row > max {
+        return vec![];
+    }
+    let report = |btn: u8| [0x1b, b'[', b'M', 32 + btn, 32 + col as u8, 32 + row as u8];
+    let mut b = report(0).to_vec();
+    if release {
+        b.extend(report(3));
+    }
+    b
+}
+
 /// Copies the emulated screen into the frame buffer.
 pub(super) fn render_screen(screen: &vt100::Screen, area: Rect, buf: &mut ratatui::buffer::Buffer) {
     use ratatui::style::Modifier;

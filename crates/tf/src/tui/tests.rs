@@ -1037,6 +1037,51 @@ fn session_drag_arms() {
 }
 
 #[test]
+fn click_report_for_claude() {
+    use vt100::{MouseProtocolEncoding as Enc, MouseProtocolMode as Mode};
+    assert_eq!(click_bytes(3, 4, Mode::ButtonMotion, Enc::Sgr), b"\x1b[<0;3;4M\x1b[<0;3;4m");
+    assert_eq!(click_bytes(3, 4, Mode::Press, Enc::Sgr), b"\x1b[<0;3;4M");
+    assert_eq!(click_bytes(3, 4, Mode::PressRelease, Enc::Default), b"\x1b[M #$\x1b[M##$");
+    assert!(click_bytes(3, 4, Mode::None, Enc::Sgr).is_empty());
+    assert!(click_bytes(224, 4, Mode::PressRelease, Enc::Default).is_empty(), "never a wrong cell");
+}
+
+#[test]
+fn session_click_goes_to_claude_but_drags_do_not() {
+    use std::io::Read;
+    let mut app = App::new(None).unwrap();
+    app.view = View::Session;
+    app.sess_area = Rect::new(10, 5, 20, 8);
+    app.screen = vt100::Parser::new(8, 20, 100);
+    let (sess, mut server) = crate::session::Attached::fake();
+    server.set_nonblocking(true).unwrap();
+    app.sess = Some(sess);
+    let mut gesture = |app: &mut App, to: u16| {
+        let ev = |kind, column| MouseEvent { kind, column, row: 6, modifiers: KeyModifiers::NONE };
+        app.on_mouse(ev(MouseEventKind::Down(MouseButton::Left), 12));
+        if to != 12 {
+            app.on_mouse(ev(MouseEventKind::Drag(MouseButton::Left), to));
+        }
+        app.on_mouse(ev(MouseEventKind::Up(MouseButton::Left), to));
+        let mut buf = [0u8; 256];
+        let n = server.read(&mut buf).unwrap_or(0);
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    assert_eq!(gesture(&mut app, 12), "", "claude didn't ask for the mouse");
+    app.screen.process(b"\x1b[?1002h\x1b[?1006h");
+    // (12, 6) on the terminal is cell (3, 2) of claude's screen
+    assert!(gesture(&mut app, 12).ends_with("\x1b[<0;3;2M\x1b[<0;3;2m"));
+    assert!(app.sess_sel.is_none());
+    // blank cells: the drag selects nothing worth copying, and claude gets nothing
+    assert_eq!(gesture(&mut app, 15), "", "a drag stays in tf");
+    assert!(app.sess_sel.is_some());
+    // scrolled back: the click is dropped
+    app.screen.process("line\r\n".repeat(30).as_bytes());
+    app.screen.set_scrollback(5);
+    assert_eq!(gesture(&mut app, 12), "", "scrolled back");
+}
+
+#[test]
 fn list_offset_reaches_headers_above_the_selection() {
     // ToDo header, 1 task, CLOSED toggle, 30 closed tasks
     let mut rows = vec![Row::Header("TODO".into()), Row::Task("T-1".into()), Row::Toggle("c", "CLOSED".into())];

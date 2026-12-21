@@ -1,6 +1,7 @@
 #![deny(clippy::disallowed_methods)]
 pub mod accounts;
 pub mod archive;
+pub mod backup;
 pub mod card;
 pub mod front;
 pub mod limit;

@@ -1,12 +1,15 @@
 mod accounts;
 mod adapters;
 mod auto;
+mod backup;
+mod backup_auto;
 mod browser;
 mod daemon;
 mod diag;
 mod dispatch_events;
 mod escalate;
 mod handoff;
+mod hub;
 mod limit;
 mod ops;
 mod origin;
@@ -267,6 +270,13 @@ enum Cmd {
         /// Start a new lead session instead of continuing the task's last one
         #[arg(long)]
         fresh: bool,
+    },
+    /// Encrypted backup of ~/.taskflow (to the hub when logged in, else a local folder)
+    Backup(backup::BackupArgs),
+    /// tf-hub: log in with a machine token, log out, show status
+    Hub {
+        #[command(subcommand)]
+        action: hub::HubCmd,
     },
     /// Check now whether a newer tf release exists (also done once a day in the background)
     UpdateCheck,
@@ -821,6 +831,8 @@ fn run() -> Result<()> {
             id,
             run::RunOpts { deliver: *deliver, force: *force, model: model.clone(), dry_run: *dry_run, quiet: *quiet, fresh: *fresh },
         )?,
+        Cmd::Backup(args) => backup::run(args)?,
+        Cmd::Hub { action } => hub::run(action)?,
         Cmd::UpdateCheck => update::run_cli(),
         Cmd::Update { check, force } => update::run_update(*check, *force).map_err(|e| anyhow::anyhow!(e))?,
         Cmd::Restart { dry_run, force } => restart::run(*dry_run, *force)?,

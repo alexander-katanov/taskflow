@@ -53,6 +53,10 @@ fn log(msg: &str) {
     println!("{} {msg}", store::now_full());
 }
 
+pub(crate) fn log_line(msg: &str) {
+    log(msg);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Lead,
@@ -140,7 +144,12 @@ impl Dispatcher {
     fn tick(&mut self) -> Result<()> {
         let _s = tf_core::trace::span("daemon.tick").min_ms(100);
         self.reap()?;
+        // a backup restore is swapping files: no new leads, no backup, until its lock goes
+        if crate::backup_auto::restore_in_progress() {
+            return Ok(());
+        }
         crate::update::spawn_check();
+        crate::backup_auto::spawn_daily();
         self.say_limit();
         self.poll_prs();
         for p in list_projects()? {

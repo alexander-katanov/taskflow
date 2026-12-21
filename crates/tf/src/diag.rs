@@ -1,5 +1,11 @@
 //! `tf trace` (readable summary of the timing trace) and `tf debug bundle` (one file to send).
+use crate::adapters::age::{Age, RealAge};
+use crate::adapters::exec::PrivateDir;
+use crate::adapters::hub::{Hub, RealHub};
+use crate::adapters::secrets::{RealSecrets, Secrets};
+use crate::adapters::sha256::sha256_file;
 use crate::adapters::{Procs, RealProcs};
+use crate::backup::hub_login;
 use anyhow::{bail, Context, Result};
 use std::collections::HashMap;
 use std::fs;
@@ -265,25 +271,35 @@ pub fn bundle(since: &str, push: bool, out_dir: Option<PathBuf>) -> Result<()> {
     Ok(())
 }
 
-/// Copies the bundle into the stats repo under debug/<machine>/ (never overwrites an existing file).
+/// Encrypts the bundle with the machine's age key and uploads it to the hub (`POST /api/public/v1/trace/<name>`).
 fn push_bundle(archive: &Path, machine: &str) -> Result<()> {
-    let Some(url) = crate::stats::config_get("stats_repo") else {
-        println!("stats_repo is not set in {}: bundle not pushed", crate::stats::config_path().display());
-        return Ok(());
+    let secrets = RealSecrets;
+    let Some((url, token)) = hub_login(&secrets)? else {
+        bail!("needs tf hub login: run tf hub login <url> first (the bundle is at {})", archive.display());
     };
-    let _s = tf_core::trace::span("stats.push");
-    let repo = home().join("stats-repo");
-    crate::stats::sync_repo(&repo, &url)?;
-    let dir = repo.join("debug").join(machine);
-    fs::create_dir_all(&dir)?;
-    let dest = dir.join(archive.file_name().unwrap());
-    if dest.exists() {
-        bail!("{} already exists in the stats repo: not overwritten", dest.display());
-    }
-    fs::copy(archive, &dest)?;
-    crate::stats::commit_push(&repo, &format!("debug bundle: {machine}"))?;
-    println!("pushed to {url} as debug/{machine}/{}", archive.file_name().unwrap().to_string_lossy());
+    let _s = tf_core::trace::span("hub.trace");
+    let name = push_with(&secrets, &RealAge, &RealHub, (&url, &token), archive, machine, chrono::Utc::now().timestamp())?;
+    println!("uploaded to {url} as {name} (encrypted)");
     Ok(())
+}
+
+fn push_with(
+    secrets: &dyn Secrets,
+    age: &dyn Age,
+    hub: &dyn Hub,
+    (url, token): (&str, &str),
+    archive: &Path,
+    machine: &str,
+    now: i64,
+) -> Result<String> {
+    let rec = crate::backup::machine_recipient(secrets, age, &mut std::io::stdout())?;
+    let name = tf_core::backup::backup_name(machine, now);
+    let tmp = PrivateDir::new("trace")?;
+    let enc = tmp.path().join(&name);
+    age.encrypt(&rec, archive, &enc)?;
+    let sum = sha256_file(&enc)?;
+    hub.upload_trace(url, token, &name, &enc, &sum)?;
+    Ok(name)
 }
 
 #[cfg(test)]
@@ -343,6 +359,25 @@ mod tests {
         assert!(list.iter().any(|l| l.starts_with("trace.jsonl")));
         let t = fs::read_to_string(d.join("trace.jsonl")).unwrap();
         assert!(t.contains("git fetch") && !t.contains("--"));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn push_uploads_encrypted_trace_not_backup() {
+        use crate::adapters::fakes::{FakeAge, FakeHub, FakeSecrets};
+        let d = std::env::temp_dir().join(format!("tf-push-test-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let a = d.join("b.tar.gz");
+        fs::write(&a, b"bundle").unwrap();
+        let (sec, age, hub) = (FakeSecrets::default(), FakeAge::default(), FakeHub::default());
+        let name = push_with(&sec, &age, &hub, ("https://h", "tok"), &a, "mac", 1_700_000_000).unwrap();
+        assert_eq!(name, "mac-20231114T221320Z.tar.gz.age");
+        let t = hub.traces.borrow();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].0.name, name);
+        assert_eq!(t[0].0.sha256.len(), 64);
+        assert!(age.calls.borrow().iter().any(|c| c.starts_with("encrypt age1fake")));
+        assert!(hub.stored.borrow().is_empty());
         let _ = fs::remove_dir_all(&d);
     }
 }

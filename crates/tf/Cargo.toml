@@ -17,5 +17,9 @@ ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
 libc = "0.2.191"
 vt100 = "0.15"
 
+[features]
+# TEST ONLY (scripts/e2e-hub.sh): secrets in a 0600 file under $TASKFLOW_HOME instead of the keychain. Never in release builds.
+e2e-file-secrets = []
+
 [lints]
 workspace = true
