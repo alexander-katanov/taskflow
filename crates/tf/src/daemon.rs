@@ -57,6 +57,32 @@ pub(crate) fn log_line(msg: &str) {
     log(msg);
 }
 
+/// The projects the dispatcher starts runs in: the active ones.
+fn dispatched(home: &std::path::Path) -> Result<Vec<tf_core::Project>> {
+    store::list_projects_in(home)
+}
+
+/// What a project wants to run, in order: delivery after accept, resume in-progress tasks, start
+/// ready ones.
+fn run_queue(t: &Tracker) -> Vec<(String, Kind)> {
+    let mut queue = vec![];
+    for c in t.tasks() {
+        let id = c.id();
+        if c.status() == "done" && c.front.get("delivered").is_none() && !after_accept_steps(t, &id).is_empty() {
+            queue.push((id, Kind::Delivery));
+        }
+    }
+    for c in t.tasks() {
+        if c.status() == "in_progress" && t.open_blockers(c).is_empty() {
+            queue.push((c.id(), Kind::Lead));
+        }
+    }
+    for c in t.ready() {
+        queue.push((c.id(), Kind::Lead));
+    }
+    queue
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
     Lead,
@@ -103,6 +129,16 @@ fn take_lock() -> Result<bool> {
     Ok(true)
 }
 
+/// config.yml may hold account tokens: a wider mode is taken away. Returns the line to log
+/// (never any content); a failure does not stop the dispatcher.
+fn tighten_config(home: &std::path::Path) -> Option<String> {
+    match store::tighten_private(&home.join("config.yml")) {
+        Ok(true) => Some("config.yml was readable by others: mode set to 0600".into()),
+        Ok(false) => None,
+        Err(e) => Some(format!("could not set config.yml to 0600: {e}")),
+    }
+}
+
 pub fn run_forever() -> Result<()> {
     fs::create_dir_all(store::home())?;
     // Several `tf` calls can start a dispatcher at once. Only the one that gets the lock goes on;
@@ -114,6 +150,9 @@ pub fn run_forever() -> Result<()> {
     fs::write(build_file(), format!("{}\n", env!("TF_VERSION")))?;
     fs::write(pid_file(), format!("{}\n", std::process::id()))?;
     log(&format!("tf daemon started (pid {}), home {}", std::process::id(), store::home().display()));
+    if let Some(line) = tighten_config(&store::home()) {
+        log(&line);
+    }
     events::trim();
     events::emit(Event::new("system", format!("dispatcher started (build {}, pid {})", env!("TF_VERSION"), std::process::id())));
     let mut d = Dispatcher {
@@ -152,7 +191,7 @@ impl Dispatcher {
         crate::backup_auto::spawn_daily();
         self.say_limit();
         self.poll_prs();
-        for p in list_projects()? {
+        for p in dispatched(&store::home())? {
             let t = Tracker::load(p.clone())?;
             let name = p.name.clone();
             let max = lead_limit(&p);
@@ -162,25 +201,8 @@ impl Dispatcher {
             };
             let mut live = t.tasks().filter(|c| busy(&c.id(), &self.jobs)).count();
 
-            // 1. delivery after accept, 2. resume in-progress tasks, 3. start ready ones
-            let mut queue: Vec<(String, Kind)> = vec![];
-            for c in t.tasks() {
-                let id = c.id();
-                if c.status() == "done" && c.front.get("delivered").is_none() && !after_accept_steps(&t, &id).is_empty() {
-                    queue.push((id, Kind::Delivery));
-                }
-            }
-            for c in t.tasks() {
-                if c.status() == "in_progress" && t.open_blockers(c).is_empty() {
-                    queue.push((c.id(), Kind::Lead));
-                }
-            }
-            for c in t.ready() {
-                queue.push((c.id(), Kind::Lead));
-            }
-
             let mut waiting: Vec<String> = vec![];
-            for (id, kind) in queue {
+            for (id, kind) in run_queue(&t) {
                 if busy(&id, &self.jobs) {
                     continue;
                 }
@@ -573,6 +595,45 @@ pub fn status() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_lead_for_an_archived_project() {
+        let home = std::env::temp_dir().join(format!("tf-daemon-archived-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        for (name, extra) in [("live", ""), ("old", "archived: 2026-01-02\n")] {
+            let dir = home.join("projects").join(name);
+            fs::create_dir_all(dir.join("tasks")).unwrap();
+            fs::write(dir.join("PROJECT.md"), format!("---\nname: {name}\n{extra}---\n")).unwrap();
+            fs::write(dir.join("tasks/T-1.md"), "---\nid: T-1\ntitle: x\nstatus: todo\n---\n\n## History\n").unwrap();
+        }
+        let starts: Vec<(String, String)> = dispatched(&home)
+            .unwrap()
+            .into_iter()
+            .flat_map(|p| {
+                let name = p.name.clone();
+                run_queue(&Tracker::load(p).unwrap()).into_iter().map(move |(id, _)| (name.clone(), id))
+            })
+            .collect();
+        assert_eq!(starts, [("live".to_string(), "T-1".to_string())]);
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn start_tightens_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = std::env::temp_dir().join(format!("tf-daemon-mode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(&home).unwrap();
+        let cfg = home.join("config.yml");
+        fs::write(&cfg, "token: SECRET\n").unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+        let line = tighten_config(&home).unwrap();
+        assert!(!line.contains("SECRET"));
+        assert_eq!(fs::metadata(&cfg).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), "token: SECRET\n");
+        assert_eq!(tighten_config(&home), None);
+        let _ = fs::remove_dir_all(home);
+    }
 
     #[test]
     fn usage_limit_is_not_a_missing_handoff() {

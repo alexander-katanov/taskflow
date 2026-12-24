@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use tf_core::models;
 use tf_core::store::home;
 use tf_core::{Project, Tracker};
 
@@ -81,6 +82,8 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
             models.entry(ty.clone()).or_insert_with(|| m.clone());
         }
     }
+    // the models each role's messages name, last one last
+    let mut reported: HashMap<String, Vec<String>> = HashMap::new();
     for v in &events {
         let role = match str_of(v, "parent_tool_use_id") {
             None => lead_role.to_string(),
@@ -90,6 +93,15 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
                 .or_else(|| str_of(v, "subagent_type").map(String::from))
                 .unwrap_or_else(|| "subagent".into()),
         };
+        if let Some(m) = v.pointer("/message/model").and_then(Value::as_str).filter(|m| !m.is_empty() && !m.starts_with('<')) {
+            if str_of(v, "type") == Some("assistant") {
+                let seen = reported.entry(role.clone()).or_default();
+                let earlier = seen.iter().position(|s| models::same_model(s, m)).map(|i| seen.remove(i));
+                let init = (role == lead_role).then_some(lead_model.as_str());
+                seen.push(models::keep_suffix(earlier.as_deref().or(init), m));
+                counts.entry(role.clone()).or_default();
+            }
+        }
         for b in blocks(v) {
             if let Some(n) = str_of(b, "name") {
                 *counts.entry(role.clone()).or_default().entry(tool_name(n)).or_insert(0) += 1;
@@ -105,7 +117,10 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
         .map(|(role, tools)| {
             let lead = role == lead_role;
             let worker = role == "tf-worker" || role == "tf-reviewer";
-            let model = if lead {
+            let ran = reported.remove(&role).unwrap_or_default();
+            let model = if let Some(m) = ran.last() {
+                m.clone()
+            } else if lead {
                 lead_model.clone()
             } else if let Some(m) = models.get(&role) {
                 m.clone()
@@ -127,6 +142,10 @@ pub fn parse_log(text: &str, c: &Ctx, machine: &str) -> Vec<Value> {
                 "run": c.run_id, "run_no": c.run_no, "role": role, "model": model, "effort": effort,
                 "tools": tools, "unused": unused,
             });
+            // several in one run (a switch, two workers on different models): all of them
+            if ran.len() > 1 {
+                rec["models"] = json!(ran);
+            }
             // Optional (absent in older records): tools/skills this role asked to have turned on.
             if let Some(r) = requested.get(&role) {
                 rec["requested"] = json!(r);
@@ -228,13 +247,7 @@ pub fn config_path() -> PathBuf {
 
 /// A `key: value` of `~/.taskflow/config.yml` (comments and quotes allowed).
 pub fn config_get(key: &str) -> Option<String> {
-    let text = fs::read_to_string(config_path()).ok()?;
-    text.lines().find_map(|l| {
-        let l = l.split('#').next().unwrap_or("");
-        let (k, v) = l.split_once(':')?;
-        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-        (k.trim() == key && !v.is_empty()).then(|| v.to_string())
-    })
+    tf_core::settings::config_value(&fs::read_to_string(config_path()).ok()?, key)
 }
 
 pub fn machine() -> String {
@@ -407,7 +420,7 @@ pub fn render(recs: &[Value]) -> String {
     for (role, rs) in roles {
         let mut calls: BTreeMap<String, u64> = BTreeMap::new();
         let mut avail: BTreeSet<String> = BTreeSet::new();
-        let mut models: BTreeSet<&str> = BTreeSet::new();
+        let mut ran: BTreeSet<String> = BTreeSet::new();
         let mut asked: BTreeMap<String, u64> = BTreeMap::new();
         for r in &rs {
             if let Some(o) = r.get("requested").and_then(Value::as_object) {
@@ -424,11 +437,11 @@ pub fn render(recs: &[Value]) -> String {
             for u in r.get("unused").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                 avail.insert(u.to_string());
             }
-            if let Some(m) = str_of(r, "model").filter(|m| !m.is_empty()) {
-                models.insert(m);
-            }
+            let several = r.get("models").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+            let one = str_of(r, "model").filter(|m| !m.is_empty());
+            ran.extend(several.chain(one).map(models::display));
         }
-        out.push_str(&format!("{role}  ({} runs; {})\n", rs.len(), models.into_iter().collect::<Vec<_>>().join(", ")));
+        out.push_str(&format!("{role}  ({} runs; {})\n", rs.len(), ran.into_iter().collect::<Vec<_>>().join(", ")));
         let mut v: Vec<_> = calls.iter().collect();
         v.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
         let show_req = !asked.is_empty();
@@ -566,6 +579,22 @@ mod tests {
 {"type":"assistant","parent_tool_use_id":"a1","message":{"content":[{"type":"tool_use","id":"c1","name":"Read","input":{"file_path":"/Users/x/f"}},{"type":"tool_use","id":"c2","name":"Read","input":{}}]}}
 {"type":"user","message":{"content":[]}}
 "#;
+
+    #[test]
+    fn models_come_from_the_messages_and_read_as_names() {
+        let log = r#"{"type":"system","subtype":"init","model":"claude-opus-5[1m]","tools":["Bash"]}
+{"type":"assistant","message":{"model":"claude-opus-5","content":[{"type":"tool_use","id":"w","name":"Agent","input":{"subagent_type":"tf-worker","model":"sonnet"}}]}}
+{"type":"assistant","parent_tool_use_id":"w","message":{"model":"claude-sonnet-5-6","content":[]}}
+{"type":"assistant","parent_tool_use_id":"w","message":{"model":"claude-haiku-4-5-20251001","content":[]}}
+"#;
+        let r = parse_log(log, &ctx(false), "m");
+        let of = |role: &str| r.iter().find(|x| x["role"] == role).unwrap().clone();
+        assert_eq!(of("lead")["model"], "claude-opus-5[1m]");
+        assert_eq!(of("tf-worker")["model"], "claude-haiku-4-5-20251001");
+        let out = render(&r);
+        assert!(out.contains("lead  (1 runs; Opus 5 [1m])"), "{out}");
+        assert!(out.contains("tf-worker  (1 runs; Haiku 4.5, Sonnet 5.6)"), "{out}");
+    }
 
     #[test]
     fn roles_counts_and_unused() {

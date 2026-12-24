@@ -577,7 +577,7 @@ fn base64_pads() {
 }
 
 /// Drag over the open card: only cells inside the card are selected, the text comes from the screen.
-/// TASKFLOW_HOME=<scratch home with project calc and task T-1> cargo test card_drag_selects -- --ignored
+/// TF_TEST_HOME=<scratch home with project calc and task T-1> cargo test card_drag_selects -- --ignored
 #[test]
 #[ignore]
 fn card_drag_selects() {
@@ -637,8 +637,9 @@ fn card_keeps_half_screen_overscroll() {
 
 #[test]
 #[ignore]
-/// TASKFLOW_HOME=<scratch home with project calc and task T-7> cargo test beep_on_new_attention -- --ignored
+/// TF_TEST_HOME=<scratch home with project calc and task T-7> cargo test beep_on_new_attention -- --ignored
 fn beep_on_new_attention() {
+    let _env = crate::test_env::home_lock();
     std::env::set_var("TF_NO_SOUND", "1");
     let mut app = App::new(Some("calc")).unwrap();
     app.refresh();
@@ -659,7 +660,7 @@ fn beep_on_new_attention() {
 }
 
 /// Manual visual check, prints the screen after the keys:
-/// TASKFLOW_HOME=… TF_NO_SOUND=1 TF_SNAP_KEYS="down l" cargo test snapshot -- --ignored --nocapture
+/// TF_TEST_HOME=… TF_NO_SOUND=1 TF_SNAP_KEYS="down l" cargo test snapshot -- --ignored --nocapture
 #[test]
 #[ignore]
 fn snapshot() {
@@ -725,6 +726,8 @@ fn app_with_sessions() -> App {
     app.list = ListState::default();
     app.spaces = vec![Space { project: test_project("p", ""), waiting: 0, unseen: 0, running: 0 }];
     app.cur = 0;
+    app.groups = Groups::default();
+    app.groups_path = None;
     app.sel = Some("T-1".into());
     app.sel_sess = None;
     app.close_overlay(OverlayKind::Input);
@@ -877,6 +880,8 @@ fn name_step_leads_to_the_pick_step() {
 
 #[test]
 fn pick_enter_with_a_bad_id_flashes_an_error_and_esc_skips() {
+    // a new session asks for an account when TASKFLOW_HOME (set by other tests) has two
+    let _home_lock = crate::test_env::home_lock();
     let mut app = app_with_sessions();
     app.open_pick(Some("x".into()), vec![]);
     for e in key("text:nope").into_iter().chain(key("enter")) {
@@ -939,7 +944,9 @@ fn rename_button_opens_a_prefilled_prompt_and_close_asks_for_a_live_session() {
     assert!(matches!(&inp.kind, InputKind::Confirm(n, Action::CloseSession) if n == "research"), "{:?}", inp.prompt);
     // main: no buttons; a click on its right edge just opens it (nothing to confirm)
     app.close_overlay(OverlayKind::Input);
-    click(&mut app, 1 + (W - 1) as u16, 1 + 3);
+    let main_row = app.rows.iter().position(|r| matches!(r, Row::Session(n) if n == session::MAIN)).expect("main's row");
+    click(&mut app, 1 + (W - 1) as u16, 1 + main_row as u16);
+    assert_eq!(app.sel_sess.as_deref(), Some(session::MAIN), "the click landed on main");
     assert!(app.input().is_none());
 }
 
@@ -1125,6 +1132,7 @@ fn app_with_tools(tag: &str) -> (App, std::path::PathBuf) {
         vec![Space { project: Project { name: "p".into(), dir: dir.clone(), path: None, card }, waiting: 0, unseen: 0, running: 0 }];
     app.set_settings(0);
     app.show_tools(ToolsView {
+        general: false,
         row: 0,
         col: 0,
         items: vec!["Bash".into(), "WebFetch".into(), "WebSearch".into()],
@@ -1220,15 +1228,15 @@ fn settings_auto_rows_live_in_their_own_tab() {
     let (mut app, path) = app_with_tools("autotab");
     app.close_overlay(OverlayKind::Tools);
     let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
-    // general tab: no auto_* rows, even with auto on
+    // project tab: no auto_* rows, even with auto on
     t.draw(|f| app.draw_settings(f, f.area())).unwrap();
     let s = text_of(&t);
-    assert!(s.contains("General") && s.contains("Auto model") && s.contains("Tools") && !s.contains("auto_low"), "{s}");
+    assert!(s.contains("Project") && s.contains("Auto model") && s.contains("Tools") && !s.contains("auto_low"), "{s}");
     // off: the tab only says so; space turns it on
     tpress(&mut app, "tab");
     assert_eq!(app.settings_tab, 1);
     t.draw(|f| app.draw_settings(f, f.area())).unwrap();
-    assert!(text_of(&t).contains("turn it on in General"));
+    assert!(text_of(&t).contains("turn it on in Project"));
     tpress(&mut app, "text:_");
     assert!(std::fs::read_to_string(&path).unwrap().contains("lead_model_auto: on"));
     // matrix: 4 rows, cycle high / model
@@ -1240,15 +1248,138 @@ fn settings_auto_rows_live_in_their_own_tab() {
     tpress(&mut app, "up"); // high
     tpress(&mut app, "text:_");
     let text = std::fs::read_to_string(&path).unwrap();
-    assert!(text.contains("auto_high_model: default") || text.contains("auto_high_model: haiku"), "{text}");
+    // from opus, the next of default · opus · sonnet · haiku · fable
+    assert!(text.contains("auto_high_model: sonnet"), "{text}");
     tpress(&mut app, "esc");
     assert_eq!((app.settings_tab, app.settings().is_some()), (0, true));
     // click on the Auto model tab
     t.draw(|f| app.draw_settings(f, f.area())).unwrap();
     let r = app.settings_rect.get();
-    let (a, _) = tab_ranges()[1];
+    let (a, _) = tab_ranges(TABS)[1];
     app.settings_click(r.x + 1 + a + 1, r.y + 1);
     assert_eq!(app.settings_tab, 1);
+}
+
+#[test]
+fn ctrl_a_archives_and_a_restore_outside_shows_up() {
+    let _home_lock = crate::test_env::home_lock();
+    let home = std::env::temp_dir().join(format!("tf-archive-ui-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("TASKFLOW_HOME", &home);
+    for name in ["a", "b"] {
+        store::init_project(name, "/nowhere").unwrap();
+    }
+    let names = |app: &App| app.spaces.iter().map(|s| s.project.name.clone()).collect::<Vec<_>>();
+    let ctrl_a = KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL);
+    let mut app = App::new(Some("a")).unwrap();
+    app.on_key(ctrl_a);
+    let asked = app.input().map(|i| i.prompt.clone()).unwrap();
+    assert!(asked.contains("tf project restore a"), "{asked}");
+    tpress(&mut app, "esc");
+    assert_eq!(names(&app), ["a", "b"]);
+    app.on_key(ctrl_a);
+    tpress(&mut app, "y");
+    // listed under ARCHIVED, and an active project is selected
+    assert_eq!(names(&app), ["a", "b"]);
+    assert!(app.spaces[0].project.archived().is_some());
+    assert_eq!(app.cur_project().as_deref(), Some("b"));
+    let err = App::new(Some("a")).err().unwrap().to_string();
+    assert!(err.contains("tf project restore a"), "{err}");
+    ops::restore_project("a").unwrap();
+    app.refresh();
+    assert_eq!(names(&app), ["a", "b"]);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn an_unchanged_refresh_reads_no_card_and_flashes_an_approval_once() {
+    let _home_lock = crate::test_env::home_lock();
+    let home = std::env::temp_dir().join(format!("tf-refresh-cache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("TASKFLOW_HOME", &home);
+    let p = store::init_project("a", "/nowhere").unwrap();
+    let card = p.tasks_dir().join("T-1.md");
+    let write = |title: &str| store::write_atomic(&card, &format!("---\nid: T-1\ntitle: {title}\nstatus: todo\n---\n")).unwrap();
+    write("one");
+    let mut app = App::new(Some("a")).unwrap();
+    let title = |app: &App| app.tracker.as_ref().unwrap().get("T-1").unwrap().title();
+    let reads = app.cards.reads();
+    app.refresh();
+    assert_eq!(app.cards.reads(), reads);
+    write("two");
+    app.refresh();
+    assert_eq!((title(&app), app.cards.reads()), ("two".to_string(), reads + 1));
+
+    let mut ev = dispatch_events::Event::new("pr_approved", "PR approved");
+    ev.ts += 5;
+    dispatch_events::emit(ev);
+    app.msg = None;
+    app.refresh();
+    assert_eq!(app.msg.take().map(|m| m.0).as_deref(), Some("PR approved"));
+    app.refresh();
+    assert!(app.msg.is_none(), "no second flash");
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn the_card_shows_the_recorded_versions_and_reads_them_only_when_changed() {
+    use tf_core::models::{Models, Reviewer};
+    let _home_lock = crate::test_env::home_lock();
+    let home = std::env::temp_dir().join(format!("tf-card-models-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("TASKFLOW_HOME", &home);
+    let p = store::init_project("a", "/nowhere").unwrap();
+    let write = |name: &str, text: &str| store::write_atomic(&p.tasks_dir().join(name), text).unwrap();
+    write("T-1.md", "---\nid: T-1\ntitle: one\nstatus: in_progress\nlead_using: opus/medium\nlead_using_auto: yes\n---\n");
+    write("T-1/T-1.1.md", "---\nid: T-1.1\ntitle: s\nstatus: done\nparent: T-1\nmodel: sonnet\n---\n");
+    write("T-1/T-1.2.md", "---\nid: T-1.2\ntitle: s2\nstatus: todo\nparent: T-1\nmodel: haiku\n---\n");
+    let mut app = App::new(Some("a")).unwrap();
+    app.view = View::Card;
+    app.sel = Some("T-1".into());
+    let card = |app: &mut App| {
+        app.load_view();
+        let t = app.tracker.as_ref().unwrap();
+        let io = &app.io.card.as_ref().unwrap().1;
+        let lines = card_lines(t, t.get("T-1").unwrap(), 100, io);
+        lines.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+    };
+    // nothing recorded: the aliases, no reviewer
+    let out = card(&mut app);
+    assert!(out.contains("lead opus / medium (auto)") && out.contains("worker(sonnet, "), "{out}");
+    assert!(!out.contains("last reviewer"), "{out}");
+
+    let ran = Models {
+        lead: Some("claude-opus-5".into()),
+        workers: [("T-1.1".to_string(), "claude-sonnet-5-6".to_string())].into(),
+        reviewer: Some(Reviewer { on: Some("T-1.1".into()), model: "claude-haiku-4-5".into() }),
+    };
+    ran.save(&p.runs_dir().join("T-1")).unwrap();
+    let out = card(&mut app);
+    for want in ["lead Opus 5 / medium (auto)", "worker(Sonnet 5.6, ", "worker(haiku, ", "last reviewer Haiku 4.5 (T-1.1)"] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    let reads = app.models_cache.reads();
+    card(&mut app);
+    assert_eq!(app.models_cache.reads(), reads);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[test]
+fn saving_a_project_setting_keeps_a_newer_edit_of_project_md() {
+    let _home_lock = crate::test_env::home_lock();
+    let home = std::env::temp_dir().join(format!("tf-save-project-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::env::set_var("TASKFLOW_HOME", &home);
+    let p = store::init_project("a", "/nowhere").unwrap();
+    let mut app = App::new(Some("a")).unwrap();
+    // another process edits PROJECT.md after the last refresh
+    let pm = p.dir.join("PROJECT.md");
+    let text = std::fs::read_to_string(&pm).unwrap().replace("## Conventions", "## Conventions\nadded outside");
+    store::write_atomic(&pm, &text).unwrap();
+    app.save_project("max_leads", Some("3"));
+    let now = std::fs::read_to_string(&pm).unwrap();
+    assert!(now.contains("added outside") && now.contains("max_leads: 3"), "{now}");
+    let _ = std::fs::remove_dir_all(home);
 }
 
 #[test]
@@ -1344,10 +1475,14 @@ fn author_line_is_first_and_meta_has_no_author() {
     let card = Card::parse(dir.join("PROJECT.md"), "---\nname: x\n---\n").unwrap();
     let t = Tracker::load(Project { name: "x".into(), dir: dir.clone(), path: None, card }).unwrap();
     let text = |l: &Line| l.spans.iter().map(|s| s.content.to_string()).collect::<String>();
-    let lines = card_lines(&t, t.get("T-1").unwrap(), 80, &CardIo::load(&t, t.get("T-1").unwrap(), &[]));
+    let lines = card_lines(&t, t.get("T-1").unwrap(), 80, &CardIo::load(&t, t.get("T-1").unwrap(), &[], &mut Default::default(), &[]));
     assert_eq!(text(&lines[0]), "by p/s2 (claude 450f8b00) via T-9");
+    // the id belongs to a session of another project: that one is named
+    let known = [crate::ops::KnownSession { project: "shop".into(), name: "ideas".into(), id: "450f8b00-1111".into() }];
+    let real = card_lines(&t, t.get("T-1").unwrap(), 80, &CardIo::load(&t, t.get("T-1").unwrap(), &[], &mut Default::default(), &known));
+    assert_eq!(text(&real[0]), "by shop/ideas (claude 450f8b00) via T-9");
     assert!(!text(&lines[1]).contains("by p/s2"), "meta line: {}", text(&lines[1]));
-    let old = card_lines(&t, t.get("T-2").unwrap(), 80, &CardIo::load(&t, t.get("T-2").unwrap(), &[]));
+    let old = card_lines(&t, t.get("T-2").unwrap(), 80, &CardIo::load(&t, t.get("T-2").unwrap(), &[], &mut Default::default(), &[]));
     assert!(!text(&old[0]).starts_with("by "));
 }
 
@@ -1369,11 +1504,11 @@ fn header_and_subtasks_show_the_lead_account_with_two_accounts() {
         |ls: &[Line]| ls.iter().map(|l| l.spans.iter().map(|s| s.content.to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
     let c = t.get("T-1").unwrap();
     let two = [acc("main", ""), acc("tok", "keychain:x")];
-    let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, &two)));
+    let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, &two, &mut Default::default(), &[])));
     assert!(out.contains("lead sonnet / medium · acct tok (token)"), "{out}");
     assert!(out.contains("worker(") && out.contains(" · tok (token)"), "{out}");
     for accs in [&two[..0], &two[..1]] {
-        let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, accs)));
+        let out = text(&card_lines(&t, c, 80, &CardIo::load(&t, c, accs, &mut Default::default(), &[])));
         assert!(!out.contains("acct") && !out.contains("(token)"), "{out}");
     }
 }
@@ -1419,6 +1554,38 @@ fn banner_click_asks_and_only_y_restarts() {
         assert!(app.input().is_none());
         assert!(app.msg.is_none(), "{code:?} must not restart anything");
     }
+}
+
+#[test]
+fn restart_questions_name_busy_and_background_sessions_apart() {
+    let mut app = app_with_sessions();
+    app.outdated = vec!["sessions"];
+    app.ask_restart_tf_about(crate::restart::Active { busy: vec!["p/a".into()], background: vec!["p/b".into()] });
+    let q = app.input().expect("confirm").prompt.clone();
+    assert!(q.contains("Busy, the turn in progress is cut: p/a."), "{q}");
+    assert!(q.contains("Background command stops (claude does not start it again): p/b."), "{q}");
+    // a long question is shown whole, not cut off in the title
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    let s: String = t.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+    assert!(s.contains("p/a") && s.contains("p/b") && s.contains("any other key: no"), "{s}");
+
+    app.ask_restart_tf_about(crate::restart::Active { busy: vec![], background: vec!["p/b".into()] });
+    let q = app.input().expect("confirm").prompt.clone();
+    assert!(q.contains("p/b") && !q.contains("Busy"), "{q}");
+}
+
+#[test]
+fn restart_of_one_session_asks_by_state() {
+    let mut app = app_with_sessions();
+    app.restart_or_ask("research", crate::session::Activity::Background);
+    let inp = app.input().expect("confirm");
+    assert!(matches!(inp.kind, InputKind::Confirm(_, Action::RestartBackground)));
+    assert!(inp.prompt.contains("background command will stop") && !inp.prompt.contains("busy"), "{}", inp.prompt);
+    app.restart_or_ask("research", crate::session::Activity::Busy);
+    let inp = app.input().expect("confirm");
+    assert!(matches!(inp.kind, InputKind::Confirm(_, Action::RestartSession)));
+    assert!(inp.prompt.contains("Claude is busy"), "{}", inp.prompt);
 }
 
 #[test]
@@ -1657,9 +1824,9 @@ fn settings_accounts_tab_edits_config_and_keeps_other_keys() {
     std::fs::write(home.join("config.yml"), "stats_repo: me/x\n").unwrap();
     let mut app = app_with_sessions();
     app.accounts = Default::default();
-    app.set_settings(0);
+    app.open_general();
     tpress(&mut app, "v");
-    assert_eq!(app.settings_tab, ACCT_TAB);
+    assert_eq!(app.gen_tab, crate::tui::general::ACCT_TAB);
     // add an account: name, then dir
     tpress(&mut app, "down");
     tpress(&mut app, "text:n");
@@ -1949,4 +2116,342 @@ fn drawing_uses_the_loaded_model_only() {
     app.push_overlay(Overlay::UpdateInfo);
     t.draw(|f| app.draw(f)).unwrap();
     assert!(text_of(&t).contains("no newer release is known"));
+}
+
+// ---- project and general settings screens ----
+
+/// A scratch TASKFLOW_HOME with this config.yml; the home lock is held while the test runs.
+fn settings_home(tag: &str, config: &str) -> (std::sync::MutexGuard<'static, ()>, std::path::PathBuf) {
+    let lock = crate::test_env::home_lock();
+    let home = std::env::temp_dir().join(format!("tf-settings-ui-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&home);
+    std::fs::create_dir_all(&home).unwrap();
+    std::env::set_var("TASKFLOW_HOME", &home);
+    std::fs::write(home.join("config.yml"), config).unwrap();
+    (lock, home)
+}
+
+fn screen(app: &mut App, w: u16, h: u16) -> String {
+    let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+    t.draw(|f| app.draw(f)).unwrap();
+    text_of(&t)
+}
+
+#[test]
+fn folder_row_picks_confirms_and_shows_refusals() {
+    let (_lock, home) = settings_home("folder", "");
+    for d in ["old", "new"] {
+        std::fs::create_dir_all(home.join(d)).unwrap();
+    }
+    let home = home.canonicalize().unwrap();
+    let (old, new) = (home.join("old"), home.join("new"));
+    store::init_project("x", &old.to_string_lossy()).unwrap();
+    let pm = home.join("projects/x/PROJECT.md");
+    let text = || std::fs::read_to_string(&pm).unwrap();
+    let before = text();
+    let mut app = App::new(Some("x")).unwrap();
+    let pick = |app: &mut App| {
+        app.overlays.clear();
+        tpress(app, "e");
+        app.set_settings(PROJECT_ROWS.len() - 1);
+        tpress(app, "enter");
+        let p = app.picker_mut().expect("the folder picker");
+        assert_eq!((p.change.as_deref(), p.dir.as_path()), (Some("x"), old.as_path()));
+        p.go(new.clone(), None);
+        tpress(app, "enter");
+    };
+    pick(&mut app);
+    let s = screen(&mut app, 200, 40);
+    for want in ["Change the project folder?", "→", "claude has no memory of", "trust"] {
+        assert!(s.contains(want), "{want}: {s}");
+    }
+    tpress(&mut app, "esc");
+    assert_eq!(text(), before);
+    assert!(app.settings().is_some());
+
+    std::fs::write(home.join("projects/x/tasks/T-1.md"), "---\nid: T-1\ntitle: t\nstatus: in_progress\n---\n").unwrap();
+    pick(&mut app);
+    assert!(app.msg.as_ref().is_some_and(|m| m.1 && m.0.contains("work in progress")), "{:?}", app.msg);
+    assert_eq!(app.top_kind(), Some(OverlayKind::Settings));
+
+    std::fs::remove_file(home.join("projects/x/tasks/T-1.md")).unwrap();
+    pick(&mut app);
+    tpress(&mut app, "y");
+    assert!(text().contains(&format!("path: {}", new.display())), "{}", text());
+    assert_eq!(app.spaces[app.cur].project.path.as_deref(), Some(new.as_path()));
+}
+
+const SECRET_CONFIG: &str =
+    "# mine\nfoo: 1\npr_watch: off # why\nstats_repo: https://u:pa55@h/r.git\naccounts:\n  - name: tok\n    token: sk-raw-SECRET\n";
+
+#[test]
+fn project_screen_shows_sources_and_x_resets() {
+    let (_lock, _home) = settings_home("project", SECRET_CONFIG);
+    let (mut app, path) = app_with_tools("src");
+    app.close_overlay(OverlayKind::Tools);
+    app.load_view();
+    let s = screen(&mut app, 130, 45);
+    assert!(s.contains("p: project settings (this project only)") && !s.contains("Accounts"), "{s}");
+    assert!(s.contains("[general]") && s.contains("[default]") && s.contains("models_unavailable"), "{s}");
+    let at = PROJECT_ROWS.iter().position(|k| *k == "pr_watch").unwrap();
+    app.set_settings(at);
+    tpress(&mut app, "right");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("pr_watch: on"));
+    assert!(screen(&mut app, 130, 45).contains("[project]"));
+    tpress(&mut app, "x");
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("pr_watch"));
+    // a typed key: invalid input is refused, a good one is written
+    app.set_settings(PROJECT_ROWS.iter().position(|k| *k == "escalate_max_rounds").unwrap());
+    tpress(&mut app, "enter");
+    tpress(&mut app, "lots");
+    tpress(&mut app, "enter");
+    assert!(app.msg.as_ref().is_some_and(|m| m.1), "{:?}", app.msg);
+    assert!(!std::fs::read_to_string(&path).unwrap().contains("escalate_max_rounds"));
+    tpress(&mut app, "enter");
+    tpress(&mut app, "ctrlu");
+    tpress(&mut app, "7");
+    tpress(&mut app, "enter");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("escalate_max_rounds: 7"));
+    // a small terminal still shows the selected last row
+    app.set_settings(PROJECT_ROWS.len() - 1);
+    assert!(screen(&mut app, 100, 14).contains("archive_after"));
+    // tools: x removes the role's line
+    tpress(&mut app, "t");
+    assert!(screen(&mut app, 130, 45).contains("tools from"));
+    tpress(&mut app, "x");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("lead_tools_off") && text.contains("worker_tools_off"), "{text}");
+}
+
+#[test]
+fn general_screen_keeps_comments_and_hides_secrets() {
+    let (_lock, home) = settings_home("general", SECRET_CONFIG);
+    let config = || std::fs::read_to_string(home.join("config.yml")).unwrap();
+    let mut app = app_with_sessions();
+    // the Tools tab reads every project's run stats: keep them in the scratch home
+    app.spaces[0].project.dir = home.clone();
+    tpress(&mut app, "S");
+    let s = screen(&mut app, 130, 45);
+    assert!(s.contains("General settings: all projects") && s.contains("hub_url") && !s.contains("pa55"), "{s}");
+    tpress(&mut app, "right"); // pr_watch off -> on
+    assert!(config().contains("pr_watch: on # why") && config().starts_with("# mine\nfoo: 1\n"), "{}", config());
+    tpress(&mut app, "x");
+    assert!(!config().contains("pr_watch") && config().contains("foo: 1"));
+    // a secret value is not prefilled, and an empty box keeps it
+    let at = crate::tui::general::rows().iter().position(|s| s.key == "stats_repo").unwrap();
+    app.set_general(at);
+    tpress(&mut app, "enter");
+    assert_eq!(app.input().map(|i| i.buf.clone()), Some(String::new()));
+    tpress(&mut app, "enter");
+    assert!(config().contains("pa55"));
+    tpress(&mut app, "v");
+    let s = screen(&mut app, 130, 45);
+    assert!(s.contains("token: set") && !s.contains("sk-raw"), "{s}");
+    // tab click on the general screen
+    tpress(&mut app, "g");
+    screen(&mut app, 130, 45);
+    let r = app.settings_rect.get();
+    let (a, _) = tab_ranges(crate::tui::general::TABS)[1];
+    click(&mut app, r.x + 1 + a + 1, r.y + 1);
+    assert!(app.tools().is_some_and(|t| t.general));
+    tpress(&mut app, "text:_"); // lead / first tool off, or refused
+    tpress(&mut app, "right");
+    tpress(&mut app, "text:_");
+    assert!(config().contains("worker_tools_off: ") && config().contains("token: sk-raw-SECRET"), "{}", config());
+    tpress(&mut app, "x");
+    assert!(!config().contains("worker_tools_off"));
+}
+
+#[test]
+fn settings_keys_are_in_the_help() {
+    let help: Vec<String> = keymap::help_lines().into_iter().map(|l| l.1).collect();
+    for want in ["Project settings (e): this project only", "General settings (S): all projects"] {
+        assert!(help.iter().any(|l| l == want), "missing {want}");
+    }
+}
+
+#[test]
+fn settings_screens_fit_80_by_24() {
+    let config = "escalate: sonnet:low, sonnet:high, opus:medium, opus:high, fable:max\nmodels_unavailable: [claude-a-very-long-model-id-one, claude-a-very-long-model-id-two]\nlead_tools_off: [WebFetch, WebSearch, NotebookEdit, SomeOtherLongToolName]\naccounts:\n  - name: a-very-long-account-name-indeed\n    config_dir: /a/very/long/config/dir/that/goes/on/and/on\n    chrome: true\n";
+    let (_lock, home) = settings_home("narrow", config);
+    let mut app = app_with_sessions();
+    app.spaces[0].project.dir = home.clone();
+    for (open, title) in [("S", "General settings: all projects"), ("e", "p: project settings")] {
+        app.overlays.clear();
+        tpress(&mut app, open);
+        for key in ["escalate", "models_unavailable", "lead_tools_off"] {
+            let rows = crate::tui::general::rows();
+            let at = if open == "S" { rows.iter().position(|s| s.key == key) } else { PROJECT_ROWS.iter().position(|k| *k == key) };
+            let Some(at) = at else { continue };
+            if open == "S" {
+                app.set_general(at);
+            } else {
+                app.set_settings(at);
+            }
+            let s = screen(&mut app, 80, 24);
+            let from = s.find(&format!(" {key} ")).unwrap_or_else(|| panic!("no {key} row: {s}"));
+            let row: String = s[from..].chars().take(75).collect();
+            assert!(row.contains('…') && row.contains("[general]"), "{row}");
+            assert!(s.contains(title) && s.contains("esc close"), "{s}");
+        }
+    }
+    app.overlays.clear();
+    tpress(&mut app, "S");
+    tpress(&mut app, "v");
+    let s = screen(&mut app, 80, 24);
+    assert!(s.contains("chrome: yes") && s.contains("a-very-long-ac… "), "{s}");
+}
+
+#[test]
+fn saves_leave_config_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let (_lock, home) = settings_home("mode", "foo: 1\n");
+    let cfg = home.join("config.yml");
+    let mode = || std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+    let widen = || std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (mut app, _path) = app_with_tools("mode");
+    type Save = fn(&mut App);
+    let saves: [Save; 2] = [|a| a.save_general("pr_watch", Some("off")), |a| a.save_accounts(vec![], crate::accounts::Strategy::Even)];
+    for save in saves {
+        widen();
+        save(&mut app);
+        assert_eq!(mode(), 0o600);
+        std::fs::remove_file(&cfg).unwrap();
+        save(&mut app);
+        assert_eq!(mode(), 0o600);
+    }
+}
+
+/// Counts what reaches the terminal.
+struct Counting(TestBackend, std::rc::Rc<std::cell::Cell<usize>>);
+
+impl ratatui::backend::Backend for Counting {
+    fn draw<'a, I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>>(&mut self, c: I) -> std::io::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.draw(c)
+    }
+    fn hide_cursor(&mut self) -> std::io::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.hide_cursor()
+    }
+    fn show_cursor(&mut self) -> std::io::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.show_cursor()
+    }
+    fn get_cursor_position(&mut self) -> std::io::Result<ratatui::layout::Position> {
+        self.0.get_cursor_position()
+    }
+    fn set_cursor_position<P: Into<ratatui::layout::Position>>(&mut self, p: P) -> std::io::Result<()> {
+        self.1.set(self.1.get() + 1);
+        self.0.set_cursor_position(p)
+    }
+    fn clear(&mut self) -> std::io::Result<()> {
+        self.0.clear()
+    }
+    fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+        self.0.size()
+    }
+    fn window_size(&mut self) -> std::io::Result<ratatui::backend::WindowSize> {
+        self.0.window_size()
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+#[test]
+fn an_unchanged_frame_writes_nothing() {
+    use ratatui::widgets::Paragraph;
+    let n = std::rc::Rc::new(std::cell::Cell::new(0));
+    let mut t = Terminal::new(Quiet::new(Counting(TestBackend::new(20, 3), n.clone()))).unwrap();
+    let mut frame = |text: &'static str, cursor: Option<u16>| {
+        let before = n.get();
+        t.draw(|f| {
+            f.render_widget(Paragraph::new(text), f.area());
+            if let Some(x) = cursor {
+                f.set_cursor_position((x, 0));
+            }
+        })
+        .unwrap();
+        n.get() - before
+    };
+    assert!(frame("a", None) > 0);
+    assert_eq!(frame("a", None), 0);
+    assert_eq!(frame("b", None), 1, "the cells only");
+    assert_eq!(frame("b", Some(1)), 2, "show and place the cursor");
+    assert_eq!(frame("b", Some(1)), 0);
+    assert_eq!(frame("b", Some(2)), 1);
+    assert_eq!(frame("c", Some(2)), 2, "writing moved the cursor: placed again");
+    assert_eq!(frame("c", None), 1, "hidden once");
+    t.clear().unwrap();
+    let before = n.get();
+    t.draw(|f| f.render_widget(Paragraph::new("c"), f.area())).unwrap();
+    assert!(n.get() > before, "after a clear everything is sent again");
+}
+
+#[test]
+fn a_frame_is_due_only_after_a_change_and_output_is_limited() {
+    use std::time::{Duration, Instant};
+    let t = Instant::now();
+    let ms = Duration::from_millis;
+    let mut p = Pace::default();
+    assert_eq!(p.due_in(t), None);
+    p.changed();
+    assert_eq!(p.due_in(t), Some(ms(0)));
+    p.drawn(t);
+    assert_eq!(p.due_in(t + ms(500)), None, "idle");
+    p.output();
+    assert_eq!(p.due_in(t + ms(10)), Some(OUTPUT_GAP - ms(10)));
+    assert_eq!(p.due_in(t + OUTPUT_GAP), Some(ms(0)), "the last state is drawn");
+    p.drawn(t + OUTPUT_GAP);
+    // a key is drawn at once, and so is its echo right behind it
+    let k = t + ms(40);
+    p.typed(k);
+    assert_eq!(p.due_in(k), Some(ms(0)));
+    p.drawn(k);
+    p.output();
+    assert!(p.due_in(k + ms(6)).unwrap().is_zero());
+    // later output waits for the frame limit again
+    p.drawn(k + ms(200));
+    p.output();
+    assert_eq!(p.due_in(k + ms(201)), Some(OUTPUT_GAP - ms(1)));
+}
+
+#[test]
+fn flash_end_session_output_and_refresh_ask_for_a_frame() {
+    let mut app = app_with_sessions();
+    app.tick(&mut Pace::default());
+    let mut pace = Pace::default();
+    app.tick(&mut pace);
+    assert_eq!(pace.due_in(Instant::now()), None, "nothing happened");
+    app.flash("hi", false);
+    assert!(!app.expire_flash(Instant::now()));
+    app.msg.as_mut().unwrap().2 = Instant::now() - FLASH;
+    app.tick(&mut pace);
+    assert!(app.msg.is_none() && pace.due_in(Instant::now()).is_some());
+    pace.drawn(Instant::now());
+    app.last_refresh = Instant::now() - REFRESH;
+    app.tick(&mut pace);
+    assert!(pace.due_in(Instant::now()).is_some());
+}
+
+#[test]
+fn typing_in_a_busy_session_adds_only_the_echo_frames() {
+    use std::time::{Duration, Instant};
+    let start = Instant::now();
+    let mut p = Pace::default();
+    let (mut frames, keys) = (0, 12);
+    // one second of output every millisecond, with 12 keys in it
+    for ms in 0..1000u64 {
+        let at = start + Duration::from_millis(ms);
+        if ms % (1000 / keys) == 40 {
+            p.typed(at);
+        }
+        p.output();
+        if p.due_in(at).is_some_and(|d| d.is_zero()) {
+            p.drawn(at);
+            frames += 1;
+        }
+    }
+    assert!(frames <= 31 + 2 * (keys + 1), "{frames}");
 }

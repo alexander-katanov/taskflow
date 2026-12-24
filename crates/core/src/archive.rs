@@ -17,7 +17,12 @@ pub fn is_archived(c: &Card) -> bool {
 
 /// The project's `archive_after` in working days; None = off (`off`, `0`, `false`). Unset = 3.
 pub fn threshold(project: &Card) -> Option<u32> {
-    match project.front.get("archive_after").map(|v| v.trim().to_lowercase()) {
+    threshold_of(&project.front)
+}
+
+/// [`threshold`] from the project's front alone.
+pub fn threshold_of(front: &crate::front::Front) -> Option<u32> {
+    match front.get("archive_after").map(|v| v.trim().to_lowercase()) {
         None => Some(DEFAULT_AFTER),
         Some(v) if v.is_empty() => Some(DEFAULT_AFTER),
         Some(v) => match v.as_str() {

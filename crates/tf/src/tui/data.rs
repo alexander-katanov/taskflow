@@ -8,6 +8,7 @@
 use super::*;
 use crate::usage::Usage;
 use std::collections::HashMap;
+use tf_core::models::{Models, ModelsCache};
 
 /// The dispatcher pane: its status file, GitHub counter and the last events.
 #[derive(Clone, Default)]
@@ -26,13 +27,30 @@ pub(super) struct CardIo {
     pub phase: Option<crate::phase::View>,
     /// account of the lead (and of its worker / reviewer subagents), only with 2+ accounts configured
     pub acct: Option<String>,
+    /// model versions the task's runs reported (`models.json`)
+    pub models: Models,
+    /// the author line, naming the session that has the card's claude id
+    pub author: Option<String>,
+}
+
+/// The runs dir with the `models.json` of a card: a subtask's is its task's.
+pub(super) fn models_dir(t: &Tracker, id: &str) -> std::path::PathBuf {
+    t.project.runs_dir().join(id.split('.').next().unwrap_or(id))
 }
 
 impl CardIo {
-    pub(super) fn load(t: &Tracker, c: &Card, accs: &[crate::accounts::Account]) -> CardIo {
+    pub(super) fn load(
+        t: &Tracker,
+        c: &Card,
+        accs: &[crate::accounts::Account],
+        models: &mut ModelsCache,
+        known: &[crate::ops::KnownSession],
+    ) -> CardIo {
         let id = c.id();
         let lead = lead_account(c, accs);
         CardIo {
+            models: models.get(&models_dir(t, &id)),
+            author: crate::ops::author_line(c, known),
             spent: crate::usage::dir_usage(&t.project.runs_dir().join(&id)),
             lead_running: run::running_lead(t, &id).is_some(),
             browser_wait: crate::browser::waiting_for(t, c).filter(|_| !crate::phase::run_alive(t, &id)),
@@ -72,6 +90,8 @@ pub(super) struct Loaded {
     /// project name → result of the copy check shown in settings
     pub copy_check: Option<(String, Result<String, String>)>,
     pub update_lines: Option<Vec<String>>,
+    /// text of config.yml, while a settings screen is open
+    pub config: String,
     /// task id → phase shown in its row
     pub task_views: HashMap<String, crate::phase::View>,
     /// session name → account label shown in its row
@@ -88,15 +108,23 @@ impl App {
             }
             View::Log => self.load_log(),
             View::Card => {
+                let mut models = std::mem::take(&mut self.models_cache);
+                let mut known = std::mem::take(&mut self.known_cache);
+                let dirs = self.session_dirs();
                 self.io.card = match (&self.tracker, self.card()) {
-                    (Some(t), Some(c)) => Some((c.id(), CardIo::load(t, c, &self.accounts.0))),
+                    (Some(t), Some(c)) => Some((c.id(), CardIo::load(t, c, &self.accounts.0, &mut models, known.get(&dirs)))),
                     _ => None,
-                }
+                };
+                self.models_cache = models;
+                self.known_cache = known;
             }
             _ => {}
         }
         if self.has_overlay(OverlayKind::UpdateInfo) {
             self.io.update_lines = crate::update::available().map(|r| crate::update::info_lines(&r, crate::update::current()));
+        }
+        if [OverlayKind::Settings, OverlayKind::General, OverlayKind::Tools].iter().any(|k| self.has_overlay(*k)) {
+            self.load_config();
         }
         if self.has_overlay(OverlayKind::Settings) {
             self.io.copy_check = self
@@ -110,6 +138,23 @@ impl App {
         if name != self.io.usage.as_ref().map(|u| u.0.clone()) {
             self.load_usage();
         }
+    }
+
+    /// (project name, folder) of every project, to look up sessions in.
+    pub(super) fn session_dirs(&self) -> Vec<(String, std::path::PathBuf)> {
+        self.spaces.iter().map(|s| (s.project.name.clone(), s.project.dir.clone())).collect()
+    }
+
+    /// The text of config.yml ("" when there is none).
+    pub(super) fn read_config(&self) -> std::io::Result<String> {
+        match fs::read_to_string(crate::stats::config_path()) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            r => r,
+        }
+    }
+
+    pub(super) fn load_config(&mut self) {
+        self.io.config = self.read_config().unwrap_or_default();
     }
 
     /// The usage label of the tasks panel title.
@@ -151,7 +196,7 @@ impl App {
                     }
                 }
                 Row::Session(n) => {
-                    if let Some(l) = session::account_label(&t.project.name, n, &self.accounts.0) {
+                    if let Some(l) = session::account_label(&t.project.dir, n, &self.accounts.0) {
                         self.io.acct_labels.insert(n.clone(), l);
                     }
                 }

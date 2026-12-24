@@ -1,11 +1,16 @@
 //! The lead: its session, live state while it runs, and the stream-json watchers.
 
+use super::tasks::TaskEvent;
 use super::*;
 
 pub(super) const LEAD: &str = include_str!("../../../../prompts/LEAD.md");
 
 /// Above this context size a continued session costs more per step than a fresh lead reading the card.
 const MAX_RESUME_TOKENS: u64 = 150_000;
+
+/// How long `claude -p` waits for background subagents after the lead's last turn (2 h; its own
+/// default is 10 min, too short for a worker continued with `SendMessage`).
+const BG_WAIT_CEILING_MS: &str = "7200000";
 
 /// Each task keeps one lead session (`lead_session` in the card): a rerun continues it with
 /// `--resume`, so the lead doesn't re-read the code it already knows. A new session starts when
@@ -90,10 +95,22 @@ impl Live {
 pub(super) struct Steps {
     /// tool_use id, label, start, subagent type (worker / reviewer / …) for an Agent call
     inflight: Vec<(String, String, u64, Option<String>)>,
+    /// task id, subagent type, start: backgrounded subagents until their notification
+    background: Vec<(String, String, u64)>,
 }
 
 impl Steps {
     pub(super) fn event(&mut self, v: &Value) {
+        match super::tasks::parse(v) {
+            Some(TaskEvent::Started { task_id, tool_use_id, kind, backgrounded: true, .. }) => {
+                // its call returns at once: count it here, not there
+                self.inflight.retain(|(i, ..)| i != tool_use_id);
+                self.background.retain(|(i, ..)| i != task_id);
+                self.background.push((task_id.to_string(), kind.to_string(), crate::phase::now()));
+            }
+            Some(TaskEvent::Ended { task_id, .. }) => self.background.retain(|(i, ..)| i != task_id),
+            _ => {}
+        }
         if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return;
         }
@@ -130,10 +147,11 @@ impl Steps {
     /// the oldest of them started), else the oldest call still in flight, else "thinking".
     pub(super) fn current(&self) -> (String, u64) {
         let mut kinds: Vec<(&str, usize)> = vec![];
-        let mut since = None;
-        for (_, _, t, sub) in &self.inflight {
-            let Some(ty) = sub else { continue };
-            since.get_or_insert(*t);
+        let mut since: Option<u64> = None;
+        let background = self.background.iter().map(|(_, ty, t)| (ty, *t));
+        let calls = self.inflight.iter().filter_map(|(_, _, t, sub)| Some((sub.as_ref()?, *t)));
+        for (ty, t) in background.chain(calls) {
+            since = Some(since.map_or(t, |s| s.min(t)));
             match kinds.iter_mut().find(|(k, _)| k == ty) {
                 Some((_, n)) => *n += 1,
                 None => kinds.push((ty, 1)),
@@ -156,30 +174,36 @@ impl Steps {
 #[derive(Default)]
 pub(super) struct SafePoints {
     in_flight: std::collections::HashSet<String>,
-    /// Results still to come after a `SendMessage` to a subagent: the lead's turn ends right after
-    /// it (result #1) and the subagent's reply arrives as a new turn (result #2). Until then
-    /// the run is busy.
-    awaiting_results: u32,
+    /// Task ids of backgrounded subagents still running.
+    pending: std::collections::HashSet<String>,
+    /// One of them ended and the lead has not taken up its report yet. (`result` events can be
+    /// held back to the very end of a run, so they cannot be counted.)
+    report_due: bool,
 }
 
 impl SafePoints {
     pub(super) fn event(&mut self, v: &Value) {
+        match super::tasks::parse(v) {
+            Some(TaskEvent::Started { task_id, backgrounded: true, .. }) => {
+                self.pending.insert(task_id.to_string());
+            }
+            Some(TaskEvent::Ended { task_id, .. }) => self.report_due |= self.pending.remove(task_id),
+            _ => {}
+        }
         if v.get("parent_tool_use_id").is_some_and(|p| !p.is_null()) {
             return;
         }
         let content = v.pointer("/message/content").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
         match v.get("type").and_then(Value::as_str) {
             Some("assistant") => {
+                self.report_due = false;
                 for c in content.iter().filter(|c| c.get("type").and_then(Value::as_str) == Some("tool_use")) {
                     if let Some(id) = c.get("id").and_then(Value::as_str) {
                         self.in_flight.insert(id.to_string());
                     }
-                    if c.get("name").and_then(Value::as_str) == Some("SendMessage") {
-                        self.awaiting_results = 2;
-                    }
                 }
             }
-            Some("result") => self.awaiting_results = self.awaiting_results.saturating_sub(1),
+            Some("result") => self.report_due = false,
             Some("user") => {
                 for c in content.iter().filter(|c| c.get("type").and_then(Value::as_str) == Some("tool_result")) {
                     if let Some(id) = c.get("tool_use_id").and_then(Value::as_str) {
@@ -192,7 +216,7 @@ impl SafePoints {
     }
 
     pub(super) fn is_safe(&self) -> bool {
-        self.in_flight.is_empty() && self.awaiting_results == 0
+        self.in_flight.is_empty() && self.pending.is_empty() && !self.report_due
     }
 }
 
@@ -470,6 +494,9 @@ pub(super) fn run_claude(l: Launch) -> Result<Ended> {
     if std::env::var("MCP_TOOL_TIMEOUT").is_err() {
         cmd.env("MCP_TOOL_TIMEOUT", "300000");
     }
+    if std::env::var_os("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS").is_none() {
+        cmd.env("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", BG_WAIT_CEILING_MS);
+    }
     scrub_claude_env(&mut cmd);
     if let Some(a) = &account {
         crate::accounts::apply_env(&mut cmd, a, &crate::adapters::RealProcs)?;
@@ -511,6 +538,11 @@ pub(super) fn run_claude(l: Launch) -> Result<Ended> {
         // claude's total at the end of this run includes the session's earlier runs
         fmt.base_cost = crate::usage::session_total(&dir, sid);
     }
+    // models.json: what ran, for the card and `tf show`. A delivery run is not the card's lead run.
+    let mut saved = Models::load(&dir);
+    if !opts.deliver {
+        fmt.ran = saved.clone();
+    }
     let mut safe = SafePoints::default();
     let mut paused = false;
     let mut started = false;
@@ -536,6 +568,9 @@ pub(super) fn run_claude(l: Launch) -> Result<Ended> {
             if !opts.quiet {
                 println!("{ts} {a:<14} {l}");
             }
+        }
+        if !opts.deliver {
+            save_ran(&fmt.ran, &mut saved, &dir);
         }
         safe.event(&v);
         steps.event(&v);
@@ -573,6 +608,14 @@ pub(super) fn run_claude(l: Launch) -> Result<Ended> {
         crate::phase::write(t, id, crate::phase::FAILED, &format!("claude exited with {st}"), me, 0);
     }
     Ok(Ended { st, fmt, paused, started, limit_hit, err_path, pause_pending })
+}
+
+/// Writes models.json when what ran changed. A failed write is only tried again at the next change:
+/// the run matters more than the label.
+fn save_ran(ran: &Models, saved: &mut Models, dir: &Path) {
+    if ran != saved && ran.save(dir).is_ok() {
+        *saved = ran.clone();
+    }
 }
 
 /// The lead's `claude` arguments; `user_prompt` is the first message so far.
@@ -685,6 +728,13 @@ pub(super) fn record_start(
         t.get_mut(id)?.front.set_raw("lead_session", sid);
     }
     if !opts.deliver {
+        // until claude reports it, this run's lead version is not known: cleared before the card
+        // names the new model, so the old version is never shown with it
+        let dir = runs_dir(t, id);
+        let mut ran = Models::load(&dir);
+        if ran.lead.take().is_some() {
+            ran.save(&dir)?;
+        }
         // what this run uses: the card header shows it, and `tf set risk` compares against it
         let c = t.get_mut(id)?;
         if crate::handoff::pending(c) {
@@ -769,6 +819,7 @@ pub(super) fn record_end(
     n: usize,
     st: std::process::ExitStatus,
     fmt: &Formatter,
+    err_path: &Path,
 ) -> Result<(Tracker, String)> {
     let mut t = Tracker::load(t.project.clone())?;
     let after = t.get(id)?.status();
@@ -781,6 +832,17 @@ pub(super) fn record_end(
     }
     for l in fmt.history_lines() {
         c.append("History", &l);
+    }
+    let stderr = fs::read_to_string(err_path).unwrap_or_default();
+    for (limit, list) in stderr.lines().filter_map(super::tasks::stopped_line) {
+        c.append(
+            "History",
+            &format!(
+                "- {} tf: claude stopped background tasks still running {limit} after the lead's last turn: {}",
+                now_short(),
+                one_line(list, 300)
+            ),
+        );
     }
     c.append("History", &format!("- {} tf: {kind} run #{n} ended ({stats}), status {}", now_short(), model::label(&after)));
     if let Some(l) = fmt.summary_line() {

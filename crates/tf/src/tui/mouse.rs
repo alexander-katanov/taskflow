@@ -4,6 +4,9 @@ impl App {
     /// Click a project to switch to it (the main session, if shown, follows), click a task to open
     /// its card, click a BACKLOG / CLOSED header to fold it. The wheel scrolls the list or the card.
     pub(super) fn on_mouse(&mut self, m: MouseEvent) {
+        if matches!(m.kind, MouseEventKind::Down(_)) {
+            self.pending_g = false;
+        }
         self.on_mouse_inner(m);
         self.load_view();
     }
@@ -17,7 +20,7 @@ impl App {
                 }
                 return;
             }
-            Some(OverlayKind::Settings) => {
+            Some(OverlayKind::Settings | OverlayKind::General) => {
                 if m.kind == MouseEventKind::Down(MouseButton::Left) {
                     self.settings_click(m.column, m.row);
                 }
@@ -61,10 +64,16 @@ impl App {
         let inside = |r: Rect| m.column > r.x && m.column + 1 < r.x + r.width && m.row > r.y && m.row + 1 < r.y + r.height;
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) if inside(self.spaces_area) => {
-                let Some(i) = space_at((m.row - self.spaces_area.y - 1) as usize, self.spaces_off, self.spaces.len()) else { return };
+                let rows = self.space_rows();
+                let Some(at) = space_at((m.row - self.spaces_area.y - 1) as usize, self.spaces_off, rows.len()) else { return };
+                let i = match rows[at] {
+                    SpaceRow::Header { group, .. } | SpaceRow::More { group, .. } => return self.toggle_group(group),
+                    SpaceRow::Project(i) => i,
+                };
                 let w = self.spaces_area.width.saturating_sub(2) as usize;
                 let col = (m.column - self.spaces_area.x - 1) as usize;
-                if w.checked_sub(col + 1).is_some_and(|from_end| from_end < 3) {
+                // an archived row has no ✕
+                if !is_archived(&self.spaces[i].project) && w.checked_sub(col + 1).is_some_and(|from_end| from_end < 3) {
                     self.ask_remove_project(i);
                     return;
                 }
@@ -207,7 +216,7 @@ impl App {
                 let d = if m.kind == MouseEventKind::ScrollDown { 1 } else { -1 };
                 if inside(self.spaces_area) {
                     let h = self.spaces_area.height.saturating_sub(2) as usize;
-                    let max = self.spaces.len().saturating_sub(h);
+                    let max = self.space_rows().len().saturating_sub(h);
                     self.spaces_off = (self.spaces_off as isize + d as isize).clamp(0, max as isize) as usize;
                 } else if inside(self.tasks_area) {
                     self.move_sel(d);

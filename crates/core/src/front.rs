@@ -165,6 +165,48 @@ impl Front {
         self.set_raw(key, &quote_if_needed(val));
     }
 
+    /// Drops a one-line key; nothing happens when it is absent.
+    pub fn remove(&mut self, key: &str) {
+        if let Some(i) = self.find(key) {
+            self.lines.remove(i);
+        }
+    }
+
+    /// The line of `key` inside `block`, and the line after the block's last one.
+    fn find_nested(&self, block: &str, key: &str) -> Option<(Option<usize>, usize)> {
+        let start = self.find(block)?;
+        let pfx = format!("{key}:");
+        let end = self.lines[start + 1..]
+            .iter()
+            .position(|l| !l.starts_with(' ') && !l.starts_with('\t'))
+            .map_or(self.lines.len(), |n| start + 1 + n);
+        let at = (start + 1..end).find(|i| self.lines[*i].trim_start().starts_with(&pfx));
+        Some((at, end))
+    }
+
+    /// Writes `key` of a nested block verbatim, adding the line or the block when missing.
+    pub fn set_nested(&mut self, block: &str, key: &str, raw: &str) {
+        match self.find_nested(block, key) {
+            Some((Some(i), _)) => {
+                let line = self.lines[i].clone();
+                let indent = &line[..line.len() - line.trim_start().len()];
+                let (_, comment) = split_comment(&line.trim_start()[key.len() + 1..]);
+                self.lines[i] = format!("{indent}{key}: {raw}{comment}");
+            }
+            Some((None, end)) => self.lines.insert(end, format!("  {key}: {raw}")),
+            None => {
+                self.lines.push(format!("{block}:"));
+                self.lines.push(format!("  {key}: {raw}"));
+            }
+        }
+    }
+
+    pub fn remove_nested(&mut self, block: &str, key: &str) {
+        while let Some((Some(i), _)) = self.find_nested(block, key) {
+            self.lines.remove(i);
+        }
+    }
+
     pub fn set_list(&mut self, key: &str, vals: &[String]) {
         self.set_raw(key, &format!("[{}]", vals.join(", ")));
     }

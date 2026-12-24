@@ -83,7 +83,8 @@ pub struct RealDaemon;
 impl DaemonCtl for RealDaemon {
     fn live_leads(&self) -> Vec<String> {
         let mut v = vec![];
-        for p in tf_core::list_projects().unwrap_or_default() {
+        // archived too: a lead started before the archive may still be writing
+        for p in tf_core::list_all_projects().unwrap_or_default() {
             let Ok(t) = tf_core::Tracker::load(p.clone()) else { continue };
             for c in t.tasks() {
                 if crate::run::running_lead(&t, &c.id()).is_some() {
@@ -164,7 +165,7 @@ pub fn run(args: &BackupArgs) -> Result<()> {
 pub fn backup_dir() -> PathBuf {
     match crate::stats::config_get("backup_dir") {
         Some(d) => tf_core::store::expand_tilde(&d),
-        None => tf_core::store::expand_tilde("~/.taskflow-backups"),
+        None => tf_core::store::expand_tilde(tf_core::settings::DEFAULT_BACKUP_DIR),
     }
 }
 
@@ -449,6 +450,10 @@ fn apply(home: &Path, extracted: &Path, d: &Diff) -> Result<()> {
         if let Some(p) = to.parent() {
             std::fs::create_dir_all(p)?;
         }
+        if f == Path::new("config.yml") {
+            tf_core::store::write_private(&to, &std::fs::read(extracted.join(f))?)?;
+            continue;
+        }
         let tmp = to.with_extension(format!("restore{}", std::process::id()));
         let step = std::fs::copy(extracted.join(f), &tmp).and_then(|_| std::fs::rename(&tmp, &to));
         if let Err(e) = step {
@@ -494,6 +499,7 @@ pub fn restore(
     let ex = tmp.path().join("files");
     std::fs::create_dir(&ex)?;
     ctx.tar.extract(&tgz, &ex)?;
+    tf_core::store::tighten_private(&ex.join("config.yml"))?;
     let d = diff(&ctx.home, &ex);
     for (label, list) in [("added", &d.added), ("changed", &d.changed), ("removed", &d.removed)] {
         for f in list {
@@ -502,6 +508,9 @@ pub fn restore(
     }
     if d == Diff::default() {
         writeln!(out, "no differences: the current files already match this backup")?;
+        if !dry_run {
+            tf_core::store::tighten_private(&ctx.home.join("config.yml"))?;
+        }
         return Ok(());
     }
     if dry_run {
@@ -533,7 +542,10 @@ pub fn restore(
     let result = (|| -> Result<()> {
         let safety = format!("{}-pre-restore", ctx.machine);
         backup_with(ctx, &safety, true, out).context("could not make the safety backup; nothing was replaced")?;
-        apply(&ctx.home, &ex, &d)
+        apply(&ctx.home, &ex, &d)?;
+        // also when config.yml was the same in the backup and so was not rewritten
+        tf_core::store::tighten_private(&ctx.home.join("config.yml"))?;
+        Ok(())
     })();
     drop(guard);
     result?;
@@ -686,6 +698,23 @@ mod tests {
     }
 
     #[test]
+    fn restore_keeps_project_archived() {
+        let r = rig();
+        let dir = r.home.join("projects/p");
+        let pm = "---\nname: p\narchived: 2026-01-02\n---\n";
+        std::fs::write(dir.join("PROJECT.md"), pm).unwrap();
+        std::fs::write(dir.join("sessions.json"), "[]").unwrap();
+        let c = ctx(&r, &RealTar, NOW, None);
+        let name = backup_with(&c, "box", false, &mut vec![]).unwrap().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let c = ctx(&r, &RealTar, NOW + 10, None);
+        restore(&c, &name, false, true, false, &mut || true, &FakeDaemon::default(), &mut vec![]).unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("PROJECT.md")).unwrap(), pm);
+        assert_eq!(std::fs::read_to_string(dir.join("sessions.json")).unwrap(), "[]");
+        assert_eq!(std::fs::read_to_string(dir.join("tasks/T-1.md")).unwrap(), "one");
+    }
+
+    #[test]
     fn restore_dry_run_changes_nothing() {
         let r = rig();
         let (name, _) = setup_restore(&r);
@@ -729,6 +758,28 @@ mod tests {
         ls(&ch, &mut out).unwrap();
         assert!(text(out).contains(&safety[0].0));
         restore(&ch, &safety[0].0, true, false, false, &mut || false, &FakeDaemon::default(), &mut vec![]).unwrap();
+    }
+
+    #[test]
+    fn restore_leaves_config_private() {
+        let r = rig();
+        let cfg = r.home.join("config.yml");
+        let mode = || std::fs::metadata(&cfg).unwrap().permissions().mode() & 0o777;
+        let c = ctx(&r, &RealTar, NOW, None);
+        let name = backup_with(&c, "box", false, &mut vec![]).unwrap().unwrap();
+        // config.yml missing, different, and unchanged while another file differs
+        for (i, now) in [None, Some("machine: other\n"), Some("machine: box\n")].into_iter().enumerate() {
+            let _ = std::fs::remove_file(&cfg);
+            if let Some(t) = now {
+                std::fs::write(&cfg, t).unwrap();
+                std::fs::set_permissions(&cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+            }
+            std::fs::write(r.home.join("projects/p/tasks/T-1.md"), "CHANGED").unwrap();
+            let c = ctx(&r, &RealTar, NOW + 10 * (i as i64 + 1), None);
+            restore(&c, &name, false, true, false, &mut || true, &FakeDaemon::default(), &mut vec![]).unwrap();
+            assert_eq!(mode(), 0o600, "case {i}");
+            assert_eq!(std::fs::read_to_string(&cfg).unwrap(), "machine: box\n");
+        }
     }
 
     #[test]

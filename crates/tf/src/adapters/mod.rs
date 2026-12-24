@@ -17,6 +17,7 @@ pub mod sha256;
 pub mod tar;
 #[allow(dead_code)]
 pub mod tmux;
+pub mod wait;
 
 pub use claude::{ClaudeRunner, RealClaude};
 #[allow(unused_imports)]

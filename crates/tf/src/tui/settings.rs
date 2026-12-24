@@ -1,38 +1,60 @@
 // No file or process access in here: draw code reads the App model only (see clippy.toml, data.rs).
 #![deny(clippy::disallowed_methods)]
 
-use super::*;
+//! The project settings screen (`e`, this project only) and what it shares with the general one
+//! (`S`, general.rs). Keys, choices, defaults and sources come from `tf_core::settings`.
 
-pub(super) const MODELS: &[&str] = &["opus", "sonnet", "haiku", "fable"];
-pub(super) const EFFORTS: &[&str] = &["default", "low", "medium", "high", "xhigh", "max"];
-/// Reviewer choices start with "worker": unset, the reviewer follows worker_model / worker_effort.
-pub(super) const REVIEWER_MODELS: &[&str] = &["worker", "opus", "sonnet", "haiku"];
-pub(super) const REVIEWER_EFFORTS: &[&str] = &["worker", "default", "low", "medium", "high", "xhigh", "max"];
-pub(super) const SETTINGS: &[(&str, &[&str])] = &[
-    ("workspace", &["in_place", "copy"]),
-    ("max_leads", &[]),
-    ("lead_model", MODELS),
-    ("lead_effort", EFFORTS),
-    ("lead_model_auto", &["off", "on"]),
-    ("lead_advisor", &["off", "fable", "opus"]),
-    ("pr", &["on", "off"]),
-    ("pr_watch", &["on", "off"]),
-    ("browser", &["off", "chrome"]),
-    ("worker_model", MODELS),
-    ("worker_effort", EFFORTS),
-    ("reviewer_model", REVIEWER_MODELS),
-    ("reviewer_effort", REVIEWER_EFFORTS),
-    ("archive_after", &["off", "1", "2", "3", "4", "5", "7", "10", "14"]),
-];
-pub(super) const TABS: &[&str] = &["General", "Auto model", "Tools", "Accounts"];
-pub(super) const ACCT_TAB: usize = 3;
-const STRATEGIES: &[&str] = &["first", "others", "even"];
+use super::*;
+use tf_core::settings::{self, Kind, Scope};
+
+pub(super) const TABS: &[&str] = &["Project", "Auto model", "Tools"];
 const RISK_ROWS: &[&str] = &["not rated", "low", "medium", "high"];
+/// The rows of the Project tab.
+pub(super) const PROJECT_ROWS: &[&str] = &[
+    "workspace",
+    "max_leads",
+    "lead_model",
+    "lead_effort",
+    "lead_model_auto",
+    "lead_advisor",
+    "pr",
+    "pr_watch",
+    "escalate",
+    "models_unavailable",
+    "escalate_max_rounds",
+    "browser",
+    "worker_model",
+    "worker_effort",
+    "reviewer_model",
+    "reviewer_effort",
+    "archive_after",
+    "favorite",
+    FOLDER_ROW,
+];
+/// The project folder: not a plain setting, enter opens the folder picker.
+pub(super) const FOLDER_ROW: &str = "folder";
+/// `archive_after` takes any number of days; these are the ones ← → step through.
+const DAY_STEPS: &[&str] = &["off", "1", "2", "3", "4", "5", "7", "10", "14"];
+
+/// What ← → cycle through for `key`; empty for keys that are typed (or `max_leads`, a counter).
+pub(super) fn choices(key: &str) -> Vec<&'static str> {
+    match settings::find(key).map(|s| s.kind) {
+        Some(Kind::Choice(c)) => c.to_vec(),
+        Some(Kind::Model(extra)) => extra.iter().chain(settings::MODEL_ALIASES).copied().collect(),
+        Some(Kind::Days) => DAY_STEPS.to_vec(),
+        _ => vec![],
+    }
+}
+
+/// Is `key` entered as text (not cycled)?
+pub(super) fn is_typed(key: &str) -> bool {
+    key != "max_leads" && choices(key).is_empty()
+}
 
 /// Where each tab label sits in the tab bar: (start, end) columns relative to the popup's inner area.
-pub(super) fn tab_ranges() -> Vec<(u16, u16)> {
+pub(super) fn tab_ranges(tabs: &[&str]) -> Vec<(u16, u16)> {
     let mut x = 1;
-    TABS.iter()
+    tabs.iter()
         .map(|t| {
             let w = t.chars().count() as u16 + 2;
             let r = (x, x + w);
@@ -42,14 +64,59 @@ pub(super) fn tab_ranges() -> Vec<(u16, u16)> {
         .collect()
 }
 
-/// The PROJECT.md key and choices of an Auto model cell. Row 0 ("not rated") is lead_model / lead_effort.
-fn auto_cell(row: usize, col: usize) -> (String, &'static [&'static str]) {
-    match (row, col) {
-        (0, 0) => ("lead_model".into(), MODELS),
-        (0, _) => ("lead_effort".into(), EFFORTS),
-        (r, 0) => (format!("auto_{}_model", RISK_ROWS[r]), crate::auto::CELL_MODELS),
-        (r, _) => (format!("auto_{}_effort", RISK_ROWS[r]), EFFORTS),
+pub(super) fn tab_bar(tabs: &[&str], cur: usize) -> Line<'static> {
+    let mut spans = vec![Span::raw(" ")];
+    for (i, t) in tabs.iter().enumerate() {
+        let st = if i == cur { Style::new().reversed().bold() } else { Style::new().dim() };
+        spans.push(Span::styled(format!(" {t} "), st));
+        spans.push(Span::raw("   "));
     }
+    Line::from(spans)
+}
+
+/// A settings popup: `header` stays, `body` scrolls so that its line `sel` is visible (at the last
+/// selectable line, `last`, as much of what follows as fits is shown too).
+pub(super) fn draw_popup(f: &mut Frame, r: Rect, block: Block, header: Vec<Line>, body: Vec<Line>, sel: usize, last: bool) {
+    let inner = block.inner(r);
+    f.render_widget(Clear, r);
+    f.render_widget(block, r);
+    let head = (header.len() as u16).min(inner.height);
+    f.render_widget(Paragraph::new(header), Rect { height: head, ..inner });
+    let rest = Rect { y: inner.y + head, height: inner.height - head, ..inner };
+    let h = rest.height as usize;
+    let off = if last { body.len().saturating_sub(h).min(sel) } else { (sel + 1).saturating_sub(h) };
+    f.render_widget(Paragraph::new(body).scroll((off as u16, 0)), rest);
+}
+
+pub(super) fn popup_block(title: String, hint: &'static str) -> Block<'static> {
+    Block::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().fg(Color::Yellow))
+        .title(Line::from(format!(" {title} ")).bold())
+        .title_bottom(Line::from(hint).dim())
+}
+
+/// `s` in at most `max` characters, ending in `…` when cut.
+pub(super) fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    s.chars().take(max.saturating_sub(1)).chain(['…']).collect()
+}
+
+/// ` key  ‹ value ›  [source]  help` (source only for keys a project can override). A long value is
+/// cut so that the source stays inside `width`.
+pub(super) fn setting_line(key: &str, value: &str, source: Option<&str>, help: &str, sel: bool, width: usize) -> Line<'static> {
+    // 21 for the key, 4 around the value, ` [source]`
+    let value = clip(value, width.saturating_sub(25 + source.map_or(0, |s| s.len() + 3)));
+    let val = if sel { format!("‹ {value} ›") } else { format!("  {value}  ") };
+    let st = if sel { Style::new().reversed() } else { Style::new() };
+    let mut spans = vec![Span::raw(format!(" {key:<20}")), Span::styled(format!("{val:<12}"), st.bold())];
+    if let Some(s) = source {
+        spans.push(Span::styled(format!(" [{s}]"), Style::new().fg(Color::Cyan)));
+    }
+    spans.push(Span::styled(format!("  {help}"), Style::new().dim()));
+    Line::from(spans)
 }
 
 /// The settings-screen hint for `max_leads`: with `workspace: in_place` the dispatcher runs only one
@@ -62,9 +129,35 @@ pub(super) fn max_leads_help(p: &Project) -> &'static str {
     }
 }
 
-/// Current `archive_after` as shown in the settings screen: `off` or a number of working days.
-fn archive_after_label(p: &Project) -> String {
-    tf_core::archive::threshold(&p.card).map_or("off".into(), |n| n.to_string())
+fn help_of(key: &str, p: &Project) -> &'static str {
+    match key {
+        "workspace" => "copy: each task in its own git worktree",
+        "max_leads" => max_leads_help(p),
+        "lead_model" => "the lead: plans, delegates, checks (new tasks)",
+        "lead_model_auto" => "on: the lead's model / effort follow the task's risk (Auto model tab)",
+        "lead_effort" => "how hard the lead thinks",
+        "worker_model" => "subagents that do the subtasks",
+        "worker_effort" => "how hard the subagents think",
+        "reviewer_model" => "worker = same as worker_model (sonnet advised)",
+        "reviewer_effort" => "worker = same as worker_effort (medium advised)",
+        "lead_advisor" => "a model the lead consults (costly: resent uncached)",
+        "archive_after" => "closed tasks older than this many working days leave the list",
+        "favorite" => "on: listed first, under FAVORITES (F on the board)",
+        "browser" => "chrome: leads drive your Chrome (one at a time; E sets it per task)",
+        "pr" => "lead opens a PR when the task changed git files",
+        "pr_watch" => "react to the PR of tasks in Review (feedback goes back to the lead)",
+        _ => settings::find(key).map_or("", |s| s.help),
+    }
+}
+
+/// The PROJECT.md key of an Auto model cell. Row 0 ("not rated") is lead_model / lead_effort.
+fn auto_cell(row: usize, col: usize) -> String {
+    match (row, col) {
+        (0, 0) => "lead_model".into(),
+        (0, _) => "lead_effort".into(),
+        (r, 0) => format!("auto_{}_model", RISK_ROWS[r]),
+        (r, _) => format!("auto_{}_effort", RISK_ROWS[r]),
+    }
 }
 
 impl App {
@@ -100,162 +193,44 @@ impl App {
 
     pub(super) fn settings_key(&mut self, k: KeyEvent) {
         let Some(row) = self.settings() else { return };
-        // tabs: General · Auto model · Tools
+        self.load_config();
+        // tabs: Project · Auto model · Tools
         match k.code {
             KeyCode::Tab => return self.settings_tab_go((self.settings_tab + 1) % TABS.len()),
             KeyCode::BackTab => return self.settings_tab_go((self.settings_tab + TABS.len() - 1) % TABS.len()),
             KeyCode::Char('g') => return self.settings_tab_go(0),
             KeyCode::Char('a') => return self.settings_tab_go(1),
             KeyCode::Char('t') => return self.settings_tab_go(2),
-            KeyCode::Char('v') => return self.settings_tab_go(ACCT_TAB),
             _ => {}
-        }
-        if self.settings_tab == ACCT_TAB {
-            return self.accounts_key(k);
         }
         if self.settings_tab == 1 {
             return self.auto_key(k);
         }
-        let n = SETTINGS.len();
+        let n = PROJECT_ROWS.len();
+        let row = row.min(n - 1);
+        let key = PROJECT_ROWS[row];
         match k.code {
+            KeyCode::Enter if key == FOLDER_ROW => self.open_folder_picker(),
+            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l' | ' ') if key == FOLDER_ROW => {}
+            KeyCode::Enter if is_typed(key) => self.ask_setting(false, key),
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::Char('e') => self.close_overlay(OverlayKind::Settings),
             KeyCode::Up | KeyCode::Char('k') => self.set_settings((row + n - 1) % n),
             KeyCode::Down | KeyCode::Char('j') => self.set_settings((row + 1) % n),
-            KeyCode::Left | KeyCode::Char('h') => self.change_setting(row, -1),
-            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => self.change_setting(row, 1),
+            KeyCode::Left | KeyCode::Char('h') => self.change_key(key, -1),
+            KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => self.change_key(key, 1),
+            KeyCode::Char('x') if settings::find(key).is_some_and(|s| s.scope == Scope::Override) => self.reset_project(key),
             _ => {}
         }
     }
 
-    /// Switches the settings tab: 0 General, 1 Auto model, 2 Tools (its own screen on top).
+    /// Switches the settings tab: 0 Project, 1 Auto model, 2 Tools (its own screen on top).
     pub(super) fn settings_tab_go(&mut self, tab: usize) {
         if tab == 2 {
             self.settings_tab = 0;
-            self.open_tools();
+            self.open_tools(false);
         } else {
             self.settings_tab = tab;
         }
-    }
-
-    /// Writes accounts and strategy into config.yml (other keys stay) and re-reads them.
-    pub(super) fn save_accounts(&mut self, accs: Vec<crate::accounts::Account>, strat: crate::accounts::Strategy) {
-        match crate::accounts::save(&accs, strat) {
-            Ok(()) => self.accounts = (accs, strat),
-            Err(e) => self.flash(format!("{e:#}"), true),
-        }
-    }
-
-    /// Keys of the Accounts tab: row 0 is account_strategy, then one row per account, then "add".
-    pub(super) fn accounts_key(&mut self, k: KeyEvent) {
-        let (mut accs, mut strat) = self.accounts.clone();
-        let n = accs.len() + 2;
-        let r = self.acct_sel.min(n - 1);
-        match k.code {
-            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') => self.settings_tab = 0,
-            KeyCode::Up | KeyCode::Char('k') => self.acct_sel = (r + n - 1) % n,
-            KeyCode::Down | KeyCode::Char('j') => self.acct_sel = (r + 1) % n,
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') if r == 0 => {
-                let d = if matches!(k.code, KeyCode::Left | KeyCode::Char('h')) { -1 } else { 1 };
-                let i = STRATEGIES.iter().position(|s| *s == strat.name()).unwrap_or(0) as i32;
-                strat = crate::accounts::Strategy::parse(STRATEGIES[(i + d).rem_euclid(STRATEGIES.len() as i32) as usize]);
-                self.save_accounts(accs, strat);
-            }
-            KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') | KeyCode::Char('c')
-                if r >= 1 && r <= accs.len() =>
-            {
-                if accs[r - 1].is_token() {
-                    return self.flash("a token account has no Claude in Chrome", true);
-                }
-                accs[r - 1].chrome = !accs[r - 1].chrome;
-                self.save_accounts(accs, strat);
-            }
-            KeyCode::Char('x') if r >= 1 && r <= accs.len() => {
-                accs.remove(r - 1);
-                self.acct_sel = r.min(accs.len() + 1);
-                self.save_accounts(accs, strat);
-            }
-            KeyCode::Enter | KeyCode::Char('n') if r >= 1 => {
-                let idx = if matches!(k.code, KeyCode::Char('n')) { accs.len() } else { r - 1 };
-                let cur = accs.get(idx).map(|a| a.name.clone()).unwrap_or_default();
-                let mut inp = Input::new(InputKind::AcctText(idx, AcctField::Name), "Account name".into());
-                inp.set(cur);
-                self.show_input(inp);
-            }
-            _ => {}
-        }
-    }
-
-    /// An account text was entered: the name step stores the name and asks the config dir next.
-    pub(super) fn acct_text(&mut self, idx: usize, field: AcctField, text: &str) {
-        let (mut accs, strat) = self.accounts.clone();
-        let text = text.trim().to_string();
-        match field {
-            AcctField::Name => {
-                if text.is_empty() {
-                    return self.flash("account name is empty", true);
-                }
-                if accs.iter().enumerate().any(|(i, a)| i != idx && a.name == text) {
-                    return self.flash(format!("there is already an account '{text}'"), true);
-                }
-                if idx >= accs.len() {
-                    accs.push(crate::accounts::Account { name: text.clone(), ..Default::default() });
-                } else {
-                    accs[idx].name = text.clone();
-                }
-                let idx = idx.min(accs.len() - 1);
-                let dir = accs[idx].config_dir.clone();
-                self.save_accounts(accs, strat);
-                let mut inp = Input::new(
-                    InputKind::AcctText(idx, AcctField::Dir),
-                    format!("Config dir of {text} (empty or ~/.claude = the default one)"),
-                );
-                inp.set(dir);
-                self.show_input(inp);
-            }
-            AcctField::Dir => {
-                if let Some(a) = accs.get_mut(idx) {
-                    a.config_dir = text;
-                    self.save_accounts(accs, strat);
-                }
-            }
-        }
-    }
-
-    /// Lines of the Accounts tab.
-    fn accounts_lines(&self) -> Vec<Line<'static>> {
-        let dim = Style::new().dim();
-        let (accs, strat) = &self.accounts;
-        let r = self.acct_sel.min(accs.len() + 1);
-        let mut lines = vec![
-            Line::styled(
-                " Global (config.yml): tf spreads runs over these Claude accounts. `tf help accounts` says how to set one up.",
-                dim,
-            ),
-            Line::raw(""),
-        ];
-        let v = if r == 0 { format!("‹ {} ›", strat.name()) } else { format!("  {}  ", strat.name()) };
-        lines.push(Line::from(vec![
-            Span::raw(format!(" {:<17}", "account_strategy")),
-            Span::styled(format!("{v:<12}"), if r == 0 { Style::new().reversed().bold() } else { Style::new().bold() }),
-            Span::styled("  first: the first until limited · others: keep the first for main · even: round robin", dim),
-        ]));
-        for (i, a) in accs.iter().enumerate() {
-            let dir = if a.is_token() {
-                a.token.as_str()
-            } else if a.config_dir.is_empty() {
-                "(default)"
-            } else {
-                a.config_dir.as_str()
-            };
-            let line =
-                format!(" {:<17}{:<16}{:<11}{:<30}chrome: {}", "account", a.name, a.kind(), dir, if a.can_chrome() { "yes" } else { "no" });
-            lines.push(if r == i + 1 { Line::styled(line, Style::new().reversed()) } else { Line::raw(line) });
-        }
-        let add = " + add an account (n)";
-        lines.push(if r == accs.len() + 1 { Line::styled(add, Style::new().reversed()) } else { Line::raw(add) });
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(" ↑↓ row · ←→ change · enter edit · n new · x remove · c chrome (saved at once) · esc back", dim));
-        lines
     }
 
     /// Keys of the Auto model tab: ↑↓ risk row, ←→ column, space / enter cycles and saves.
@@ -266,70 +241,98 @@ impl App {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('e') => self.settings_tab = 0,
             _ if !on => {
                 if matches!(k.code, KeyCode::Enter | KeyCode::Char(' ')) {
-                    self.change_key("lead_model_auto", &["off", "on"], 1);
+                    self.change_key("lead_model_auto", 1);
                 }
             }
             KeyCode::Up | KeyCode::Char('k') => self.auto_sel = ((r + 3) % 4, c),
             KeyCode::Down | KeyCode::Char('j') => self.auto_sel = ((r + 1) % 4, c),
             KeyCode::Left | KeyCode::Char('h') | KeyCode::Right | KeyCode::Char('l') => self.auto_sel = (r, 1 - c),
-            KeyCode::Enter | KeyCode::Char(' ') => {
-                let (key, choices) = auto_cell(r, c);
-                self.change_key(&key, choices, 1);
-            }
+            KeyCode::Enter | KeyCode::Char(' ') => self.change_key(&auto_cell(r, c), 1),
             _ => {}
         }
     }
 
-    /// Mouse click while the settings overlay is open: a tab in the tab bar.
+    /// Mouse click while a settings screen is open: a tab in the tab bar.
     pub(super) fn settings_click(&mut self, col: u16, row: u16) {
         let r = self.settings_rect.get();
         if row != r.y + 1 {
             return;
         }
+        let general = self.top_kind() == Some(OverlayKind::General);
+        let tabs = if general { general::TABS } else { TABS };
         let x = r.x + 1;
-        if let Some(i) = tab_ranges().iter().position(|(a, b)| col >= x + a && col < x + b) {
-            self.settings_tab_go(i);
+        if let Some(i) = tab_ranges(tabs).iter().position(|(a, b)| col >= x + a && col < x + b) {
+            if general {
+                self.general_tab_go(i);
+            } else {
+                self.settings_tab_go(i);
+            }
         }
     }
 
     /// Steps a setting to the previous / next value and saves PROJECT.md right away.
-    pub(super) fn change_setting(&mut self, row: usize, d: i32) {
-        let (key, choices) = SETTINGS[row];
-        self.change_key(key, choices, d);
-    }
-
-    pub(super) fn change_key(&mut self, key: &str, choices: &[&str], d: i32) {
-        let Some(sp) = self.spaces.get_mut(self.cur) else { return };
-        let card = &mut sp.project.card;
-        let cur = card.front.get(key).unwrap_or_default();
-        let cur = if cur.is_empty() { crate::auto::cell_default(key).map_or(cur, String::from) } else { cur };
-        let cur = if cur.is_empty() && key == "lead_model_auto" { "off".to_string() } else { cur };
-        let cur = if cur.is_empty() && (key.ends_with("_effort") && !key.starts_with("reviewer")) { "default".to_string() } else { cur };
-        let cur = if cur.is_empty() && key.starts_with("reviewer_") { "worker".to_string() } else { cur };
-        let cur = if cur.is_empty() && key == "lead_advisor" { "off".to_string() } else { cur };
-        let cur = if cur.is_empty() && (key == "pr" || key == "pr_watch") { "on".to_string() } else { cur };
-        let cur = if cur.is_empty() && key == "browser" { "off".to_string() } else { cur };
-        let cur = if key == "archive_after" { tf_core::archive::threshold(card).map_or("off".into(), |n| n.to_string()) } else { cur };
-        let new = if choices.is_empty() {
-            // a number: max_leads
+    pub(super) fn change_key(&mut self, key: &str, d: i32) {
+        let Some(sp) = self.spaces.get(self.cur) else { return };
+        let cur = settings::effective(key, Some(&sp.project.card.front), &self.io.config).value.unwrap_or_default();
+        let cur = if key == "archive_after" { settings::archive_label(&cur) } else { cur };
+        let choices = choices(key);
+        let new = if key == "max_leads" {
             let v: i32 = cur.parse().unwrap_or(1);
             (v + d).clamp(1, 9).to_string()
+        } else if choices.is_empty() {
+            return;
         } else {
             let i = choices.iter().position(|c| *c == cur).map_or(0, |i| (i as i32 + d).rem_euclid(choices.len() as i32) as usize);
             choices[i].to_string()
         };
-        if new == cur {
+        if new != cur {
+            self.save_project(key, Some(&new));
+        }
+    }
+
+    /// Removes the project's line of an override key: back to the general default.
+    pub(super) fn reset_project(&mut self, key: &str) {
+        let Some(sp) = self.spaces.get(self.cur) else { return };
+        let e = settings::effective(key, Some(&sp.project.card.front), &self.io.config);
+        if e.source != settings::Source::Project {
+            return self.flash(format!("{key}: the project does not set it"), false);
+        }
+        self.save_project(key, None);
+    }
+
+    /// Writes (None: removes) one key in PROJECT.md.
+    pub(super) fn save_project(&mut self, key: &str, value: Option<&str>) {
+        if self.refuse_archived() {
             return;
         }
-        card.front.set_raw(key, &new);
+        let Some(sp) = self.spaces.get_mut(self.cur) else { return };
+        // the loaded card is a copy from the last refresh: edit what is on disk now
+        let mut card = match store::read_project_card(&sp.project) {
+            Ok(c) => c,
+            Err(e) => return self.flash(format!("{e:#}"), true),
+        };
+        let mut front = card.front.clone();
+        match value {
+            Some(v) => {
+                if let Err(e) = settings::project_set(&mut front, key, v) {
+                    return self.flash(format!("{e:#}"), true);
+                }
+            }
+            None => settings::project_unset(&mut front, key),
+        }
+        card.front = front;
         let r = store::write_atomic(&card.path, &card.render());
+        sp.project.card = card;
         let name = sp.project.name.clone();
         match r {
-            Ok(()) if key == "workspace" && new == "copy" => match run::copy_check(&sp.project) {
+            Ok(()) if key == "workspace" && value == Some("copy") => match run::copy_check(&sp.project) {
                 Ok(c) => self.flash(format!("{name}: workspace = copy ({c})"), false),
                 Err(e) => self.flash(format!("{name}: workspace = copy, but tasks will not start: {e:#}"), true),
             },
-            Ok(()) => self.flash(format!("{name}: {key} = {new}"), false),
+            Ok(()) => match value {
+                Some(v) => self.flash(format!("{name}: {key} = {}", settings::mask(v)), false),
+                None => self.flash(format!("{name}: {key} removed from PROJECT.md (general default)"), false),
+            },
             Err(e) => self.flash(format!("{e:#}"), true),
         }
     }
@@ -337,110 +340,57 @@ impl App {
     pub(super) fn draw_settings(&self, f: &mut Frame, area: Rect) {
         let (Some(row), Some(sp)) = (self.settings(), self.spaces.get(self.cur)) else { return };
         let p = &sp.project;
-        let w = area.width.saturating_sub(8).min(84);
-        let h = (SETTINGS.len() as u16 + 12).min(area.height);
+        let w = area.width.saturating_sub(4).min(100);
+        let h = (PROJECT_ROWS.len() as u16 + 16).min(area.height);
         let r = popup_rect(area, w, h, area.y + area.height.saturating_sub(h) / 3);
-        f.render_widget(Clear, r);
         self.settings_rect.set(r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::Yellow))
-            .title(Line::from(format!(" {} settings ", p.name)).bold())
-            .title_bottom(Line::from(" ↑↓ select · ←→ change (saved at once) · tab / g a t switch tab · esc close ").dim());
-        let mut lines = vec![self.tab_bar(), Line::raw("")];
-        if self.settings_tab == ACCT_TAB {
-            lines.extend(self.accounts_lines());
-            f.render_widget(Paragraph::new(lines).block(block), r);
-            return;
-        }
+        let block = popup_block(
+            format!("{}: project settings (this project only)", p.name),
+            " ↑↓ row · ←→ change · enter type · x default · tab tabs · esc close ",
+        );
+        let header = vec![tab_bar(TABS, self.settings_tab), Line::raw("")];
         if self.settings_tab == 1 {
-            lines.extend(self.auto_lines(p));
-            f.render_widget(Paragraph::new(lines).block(block), r);
+            let sel = 4 + self.auto_sel.0;
+            draw_popup(f, r, block, header, self.auto_lines(p), sel, self.auto_sel.0 == 3);
             return;
         }
-        for (i, (key, _)) in SETTINGS.iter().enumerate() {
-            let mut v = p.card.front.get(key).unwrap_or_default();
-            if v.is_empty() {
-                v = crate::auto::cell_default(key).map(String::from).unwrap_or_default();
-            }
-            if v.is_empty() && *key == "lead_model_auto" {
-                v = "off".into();
-            }
-            if v.is_empty() && (key.ends_with("_effort") && !key.starts_with("reviewer")) {
-                v = "default".into();
-            }
-            if v.is_empty() && key.starts_with("reviewer_") {
-                v = "worker".into();
-            }
-            if v.is_empty() && *key == "lead_advisor" {
-                v = "off".into();
-            }
-            if v.is_empty() && (*key == "pr" || *key == "pr_watch") {
-                v = "on".into();
-            }
-            if v.is_empty() && *key == "browser" {
-                v = "off".into();
-            }
-            if *key == "archive_after" {
-                v = archive_after_label(p);
-            }
-            let help = match *key {
-                "workspace" => "copy: each task in its own git worktree",
-                "max_leads" => max_leads_help(p),
-                "lead_model" => "the lead: plans, delegates, checks (new tasks)",
-                "lead_model_auto" => "on: the lead's model / effort follow the task's risk (Auto model tab)",
-                "lead_effort" => "how hard the lead thinks",
-                "worker_model" => "subagents that do the subtasks",
-                "worker_effort" => "how hard the subagents think",
-                "reviewer_model" => "worker = same as worker_model (sonnet advised)",
-                "reviewer_effort" => "worker = same as worker_effort (medium advised)",
-                "lead_advisor" => "a model the lead consults (costly: resent uncached)",
-                "archive_after" => "closed tasks older than this many working days leave the list",
-                "browser" => "chrome: leads drive your Chrome (one at a time; E sets it per task)",
-                "pr" => "lead opens a PR when the task changed git files",
-                "pr_watch" => "react to the PR of tasks in Review (feedback goes back to the lead)",
-                _ => "",
-            };
-            let sel = i == row;
-            let val = if sel { format!("‹ {v} ›") } else { format!("  {v}  ") };
-            let st = if sel { Style::new().reversed() } else { Style::new() };
-            lines.push(Line::from(vec![
-                Span::raw(format!(" {key:<19}")),
-                Span::styled(format!("{val:<12}"), st.bold()),
-                Span::styled(format!("  {help}"), Style::new().dim()),
-            ]));
+        let row = row.min(PROJECT_ROWS.len() - 1);
+        let mut lines = vec![];
+        for (i, key) in PROJECT_ROWS.iter().enumerate() {
+            let Some(spec) = settings::find(key) else { continue };
+            let e = settings::effective(key, Some(&p.card.front), &self.io.config);
+            let source = (spec.scope == Scope::Override).then(|| e.source.label());
+            let value = settings::display_value(spec, &e);
+            lines.push(setting_line(key, &value, source, help_of(key, p), i == row, w.saturating_sub(2) as usize));
         }
         let dim = Style::new().dim();
+        let info = |name: &str, v: String| Line::from(vec![Span::raw(format!(" {name:<20}")), Span::raw(v)]);
         let path = p.path.as_ref().map(|x| x.display().to_string()).unwrap_or_default();
         lines.push(Line::raw(""));
-        lines.push(Line::from(vec![Span::raw(format!(" {:<19}", "folder")), Span::raw(path)]));
-        if run::in_place(p) {
-            // nothing to check
-        } else {
+        let selected = PROJECT_ROWS[row] == FOLDER_ROW;
+        let sel_line = if selected { lines.len() } else { row };
+        lines.push(setting_line(FOLDER_ROW, &path, None, "enter: change", selected, w.saturating_sub(2) as usize));
+        if !run::in_place(p) {
             let (txt, style) = match self.io.copy_check.as_ref().filter(|c| c.0 == p.name).map(|c| &c.1) {
                 Some(Ok(s)) => (s.clone(), Style::new().fg(Color::Green)),
                 Some(Err(e)) => (e.clone(), Style::new().fg(Color::Red)),
-                None => ("checking…".to_string(), Style::new().dim()),
+                None => ("checking…".to_string(), dim),
             };
-            lines.push(Line::from(vec![Span::raw(format!(" {:<19}", "copy check")), Span::styled(txt, style)]));
+            lines.push(Line::from(vec![Span::raw(format!(" {:<20}", "copy check")), Span::styled(txt, style)]));
         }
         let dispatcher = if self.daemon_on { "on: ToDo tasks start by themselves" } else { "off: ToDo tasks wait for s (D turns it on)" };
-        lines.push(Line::from(vec![Span::raw(format!(" {:<19}", "dispatcher")), Span::raw(dispatcher)]));
+        lines.push(info("dispatcher", dispatcher.into()));
+        // shown only: edited in PROJECT.md or with `tf project settings`
+        for key in ["repos", "delivery.before_review", "delivery.after_accept"] {
+            if let Some(v) = settings::project_value(&p.card.front, key).filter(|v| !v.is_empty()) {
+                lines.push(info(key.trim_start_matches("delivery."), format!("{} (read-only here)", settings::mask(&v))));
+            }
+        }
         lines.push(Line::raw(""));
         lines.push(Line::styled(" Conventions (tests, linter, commit rules) and delivery steps live in", dim));
         lines.push(Line::styled(format!(" {}", p.card.path.display()), dim));
         lines.push(Line::styled(" Edit that file, or ask the main session to.", dim));
-        f.render_widget(Paragraph::new(lines).block(block), r);
-    }
-
-    fn tab_bar(&self) -> Line<'static> {
-        let mut spans = vec![Span::raw(" ")];
-        for (i, t) in TABS.iter().enumerate() {
-            let st = if i == self.settings_tab { Style::new().reversed().bold() } else { Style::new().dim() };
-            spans.push(Span::styled(format!(" {t} "), st));
-            spans.push(Span::raw("   "));
-        }
-        Line::from(spans)
+        draw_popup(f, r, block, header, lines, sel_line, selected);
     }
 
     /// The Auto model tab: a short explanation and the risk → model / effort matrix.
@@ -456,7 +406,7 @@ impl App {
             lines.push(Line::from(vec![
                 Span::raw(" lead_model_auto is "),
                 Span::styled("off", Style::new().bold()),
-                Span::raw(": turn it on in General, or press space / enter here"),
+                Span::raw(": turn it on in Project, or press space / enter here"),
             ]));
             return lines;
         }
@@ -464,15 +414,9 @@ impl App {
         for (r, name) in RISK_ROWS.iter().enumerate() {
             let mut spans = vec![Span::raw(format!(" {name:<12}"))];
             for c in 0..2 {
-                let (key, _) = auto_cell(r, c);
-                let raw = p.card.front.get(&key).unwrap_or_default();
-                let def = crate::auto::cell_default(&key);
-                let v = if raw.is_empty() {
-                    def.map(String::from).unwrap_or_else(|| if c == 1 { "default".into() } else { String::new() })
-                } else {
-                    raw
-                };
-                let changed = def.is_some_and(|d| d != v);
+                let key = auto_cell(r, c);
+                let v = settings::effective(&key, Some(&p.card.front), &self.io.config).value.unwrap_or_default();
+                let changed = crate::auto::cell_default(&key).is_some_and(|d| d != v);
                 let sel = self.auto_sel == (r, c);
                 let txt = if sel { format!("‹ {v} ›") } else { format!("  {v}  ") };
                 let mut st = if changed {

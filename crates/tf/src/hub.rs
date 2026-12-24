@@ -42,42 +42,15 @@ pub fn run(cmd: &HubCmd) -> Result<()> {
 
 // ---- config.yml editing ----
 
-/// New config text with top-level `key` set to `value` (None removes it). Other keys, comments
-/// and order stay.
-pub fn config_set(old: &str, key: &str, value: Option<&str>) -> String {
-    let mut out = String::new();
-    let mut done = false;
-    for l in old.lines() {
-        let top = !(l.starts_with(' ') || l.starts_with('\t') || l.trim_start().starts_with('#'));
-        if top && l.split(':').next().map(str::trim) == Some(key) && l.contains(':') {
-            if let (Some(v), false) = (value, done) {
-                out.push_str(&format!("{key}: {v}\n"));
-            }
-            done = true;
-            continue;
-        }
-        out.push_str(l);
-        out.push('\n');
-    }
-    if let (Some(v), false) = (value, done) {
-        out.push_str(&format!("{key}: {v}\n"));
-    }
-    out
-}
+pub use tf_core::settings::{config_set, valid_machine};
 
 fn save_key(cfg: &Path, key: &str, value: Option<&str>) -> Result<()> {
     let old = std::fs::read_to_string(cfg).unwrap_or_default();
-    tf_core::store::write_atomic(cfg, &config_set(&old, key, value))
+    tf_core::store::write_private(cfg, config_set(&old, key, value).as_bytes())
 }
 
 fn cfg_get(cfg: &Path, key: &str) -> Option<String> {
-    let text = std::fs::read_to_string(cfg).ok()?;
-    text.lines().find_map(|l| {
-        let l = l.split('#').next().unwrap_or("");
-        let (k, v) = l.split_once(':')?;
-        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
-        (k.trim() == key && !v.is_empty()).then(|| v.to_string())
-    })
+    tf_core::settings::config_value(&std::fs::read_to_string(cfg).ok()?, key)
 }
 
 // ---- commands, on traits ----
@@ -133,15 +106,6 @@ pub fn status(secrets: &dyn Secrets, hub: &dyn Hub, cfg: &Path) -> String {
 }
 
 // ---- machine name ----
-
-/// Hub rules: 1 to 64 of `A-Z a-z 0-9 . _ -`, starts with a letter or digit, no `..`.
-pub fn valid_machine(n: &str) -> bool {
-    !n.is_empty()
-        && n.len() <= 64
-        && n.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-        && n.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-        && !n.contains("..")
-}
 
 /// The machine name; when `machine:` is unset and we are on a terminal, ask once and save it.
 /// Without a terminal it is the hostname fallback and nothing is saved.
@@ -247,6 +211,19 @@ mod tests {
         let text = std::fs::read_to_string(&p).unwrap();
         assert!(!text.contains("hub_url") && text.contains("machine: box-1"));
         assert!(status(&sec, &hub, &p).contains("not logged in"));
+    }
+
+    #[test]
+    fn saved_key_keeps_config_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let p = cfg("mode", "foo: 1\n");
+        let mode = || std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_key(&p, "machine", Some("a")).unwrap();
+        assert_eq!(mode(), 0o600);
+        std::fs::remove_file(&p).unwrap();
+        save_key(&p, "machine", Some("b")).unwrap();
+        assert_eq!(mode(), 0o600);
     }
 
     #[test]

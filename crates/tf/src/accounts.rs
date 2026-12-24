@@ -242,7 +242,7 @@ With one account or none, nothing changes.
 pub fn save(accs: &[Account], strat: Strategy) -> anyhow::Result<()> {
     let p = crate::stats::config_path();
     let old = std::fs::read_to_string(&p).unwrap_or_default();
-    tf_core::store::write_atomic(&p, &write_text(&old, accs, strat))
+    tf_core::store::write_private(&p, write_text(&old, accs, strat).as_bytes())
 }
 
 #[cfg(test)]

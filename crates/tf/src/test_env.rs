@@ -1,5 +1,5 @@
-//! Test-only: tests share one process, and TASKFLOW_HOME is process-global.
-//! Every test that sets it holds this lock for its whole body.
+//! Test-only: tests share one process, and its environment (TASKFLOW_HOME and the rest) is
+//! process-global. Every test that changes it holds this lock for its whole body.
 use std::sync::{Mutex, MutexGuard};
 
 static HOME: Mutex<()> = Mutex::new(());

@@ -10,11 +10,13 @@ pub(super) enum Action {
     CloseSession,
     /// restart the session named in the Confirm's string (it is busy)
     RestartSession,
+    /// restart the session named in the Confirm's string (it runs a background command)
+    RestartBackground,
     /// stop the session named in the Confirm's string in tf (its command was just copied)
     StopSession,
     /// restart the tf server (it is older than tf); the string is the session the user wanted restarted
     RestartServer,
-    /// restart tf's dispatcher and session server (only `y` confirms); the string is "force" when a session is busy
+    /// restart tf's dispatcher and session server (only `y` confirms); what it may cut is in `App::restart_asked`
     RestartTf,
     /// the main session adopts the conversation whose id is in the Confirm's string
     AdoptMain,
@@ -22,6 +24,8 @@ pub(super) enum Action {
     Reopen,
     /// remove the project named in the Confirm's string from tf (its data moves to removed/)
     RemoveProject,
+    /// archive the project named in the Confirm's string
+    ArchiveProject,
     /// tools screen: turn off everything unused in the last 30 days
     ToolsUnused,
 }
@@ -260,7 +264,7 @@ impl App {
             }
             if matches!(action, Action::RestartTf) {
                 if k.code == KeyCode::Char('y') {
-                    self.restart_tf_with(id == "force");
+                    self.restart_tf_with();
                 }
                 return;
             }
@@ -271,12 +275,14 @@ impl App {
                     Action::Start => self.start_lead(&id),
                     Action::Dispatcher => self.dispatcher_on(),
                     Action::CloseSession => self.close_session(&id),
-                    Action::RestartSession => self.restart_session(&id),
+                    Action::RestartSession => self.confirmed_restart(&id, crate::session::Activity::Busy),
+                    Action::RestartBackground => self.confirmed_restart(&id, crate::session::Activity::Background),
                     Action::RestartServer => self.restart_server(&id),
                     Action::StopSession => self.stop_session(&id),
                     Action::AdoptMain => self.adopt_main(&id),
                     Action::ToolsUnused => self.tools_off_unused(),
                     Action::RemoveProject => self.remove_project(&id),
+                    Action::ArchiveProject => self.archive_project(&id),
                     Action::Reopen | Action::RestartTf => {}
                 }
             }
@@ -378,6 +384,7 @@ impl App {
             InputKind::RenameTerminal(from) => self.rename_terminal(&from, &text),
             InputKind::Close(id) => self.act(|t| ops::close(t, &id, Some(&text), WHO)),
             InputKind::AcctText(idx, field) => self.acct_text(idx, field, &text),
+            InputKind::Setting(general, key) => self.setting_text(general, key, &text),
             _ if text.is_empty() => self.flash("empty — nothing sent", true),
             InputKind::Answer(id) => self.act(|t| ops::answer(t, &id, &text, WHO)),
             InputKind::Reject(id) => self.act(|t| ops::reject(t, &id, &text, WHO)),
@@ -386,6 +393,9 @@ impl App {
     }
 
     pub(super) fn start_lead(&mut self, id: &str) {
+        if self.refuse_archived() {
+            return;
+        }
         let Some(t) = &self.tracker else { return };
         let r = (|| -> Result<u32> {
             let c = t.get(id)?;

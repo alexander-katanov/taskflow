@@ -1,6 +1,7 @@
 #![allow(unused_imports)]
 use super::*;
 use crate::adapters::{Procs, RealProcs};
+use tf_core::store::{real_path, Project};
 
 // ---------- server ----------
 
@@ -309,7 +310,7 @@ pub(super) fn transcript_exists(id: &str) -> bool {
 
 /// Where claude keeps its data: $CLAUDE_CONFIG_DIR and any `~/.claude*` (a wrapper may pick one
 /// by folder).
-pub(super) fn config_bases() -> Vec<PathBuf> {
+pub fn config_bases() -> Vec<PathBuf> {
     let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
     let mut bases: Vec<PathBuf> = std::env::var("CLAUDE_CONFIG_DIR").map(PathBuf::from).into_iter().collect();
     if let Ok(rd) = fs::read_dir(&home) {
@@ -328,18 +329,32 @@ pub(super) fn claude_status(pid: u32) -> Option<String> {
     })
 }
 
-/// Is a turn really running? claude's own status wins ("idle" = not busy, anything else = busy);
+/// What a restart would cut off in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Activity {
+    /// the turn is over, nothing runs
+    Free,
+    /// the turn is over, a background command still runs (a restart stops it for good)
+    Background,
+    /// mid-turn, waiting for an answer, or a state tf does not know
+    Busy,
+}
+
+/// claude's own status wins ("idle" = free, "shell" = background command, anything else = busy);
 /// without it, PTY output within BUSY_MS (an idle claude redraws too, so this is only a fallback).
-pub fn decide_busy(status: Option<&str>, last_output: u64, now_ms: u64) -> bool {
+pub fn activity_of(status: Option<&str>, last_output: u64, now_ms: u64) -> Activity {
     match status {
-        Some(st) => st != "idle",
-        None => now_ms.saturating_sub(last_output) < BUSY_MS,
+        Some("idle") => Activity::Free,
+        Some("shell") => Activity::Background,
+        Some(_) => Activity::Busy,
+        None if now_ms.saturating_sub(last_output) < BUSY_MS => Activity::Busy,
+        None => Activity::Free,
     }
 }
 
 impl LiveSession {
-    pub fn is_busy(&self) -> bool {
-        decide_busy(claude_status(self.pid).as_deref(), self.last_output, now_ms())
+    pub fn activity(&self) -> Activity {
+        activity_of(claude_status(self.pid).as_deref(), self.last_output, now_ms())
     }
 }
 
@@ -385,11 +400,8 @@ pub fn resume_command(project: &str, name: &str) -> Result<String> {
     let Some(tr) = (!id.is_empty()).then(|| find_transcript(&id)).flatten() else {
         bail!("session '{name}' has no conversation yet (open it in tf and talk to it first)");
     };
-    // same folder choice as start(): where the conversation began, else the project folder
-    let mut cwd = p.path.clone().unwrap_or_default();
-    if let Some(orig) = transcript_cwd(&tr).filter(|o| o.is_dir()) {
-        cwd = orig;
-    }
+    // same folder choice as start()
+    let cwd = conversation_folder(&p, &p.path.clone().unwrap_or_default(), Some(&tr));
     // <config>/projects/<folder>/<id>.jsonl
     let base = tr.parent().and_then(Path::parent).and_then(Path::parent).map(Path::to_path_buf);
     let default = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".claude");
@@ -398,7 +410,7 @@ pub fn resume_command(project: &str, name: &str) -> Result<String> {
     if let Some(a) = account_for(project, name, &crate::accounts::load().0) {
         config = crate::accounts::env_dir(&a).map(PathBuf::from);
     }
-    let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| "claude".into());
+    let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| tf_core::settings::DEFAULT_MAIN_CMD.into());
     Ok(format_resume_command(&cwd, config.as_deref(), project, &cmd, &id))
 }
 
@@ -420,6 +432,26 @@ pub fn transcript_cwd(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Where a conversation of the project continues. One begun in a former folder of the project
+/// moves to the current one (same subfolder if there is one), also when the former folder is still
+/// there; one begun elsewhere stays where it began while that folder exists.
+fn conversation_folder(p: &Project, current: &Path, transcript: Option<&Path>) -> PathBuf {
+    let Some(orig) = transcript.and_then(transcript_cwd) else { return current.to_path_buf() };
+    let (at, now) = (real_path(&orig), real_path(current));
+    let mut former: Vec<PathBuf> = tf_core::folder::former_paths(&p.card.front).iter().map(|f| real_path(f)).collect();
+    // the deepest former folder that holds it decides the subfolder
+    former.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    let moved = former.iter().find(|f| at.starts_with(f)).and_then(|f| tf_core::folder::follow(&at, f, &now, &|d| d.is_dir()));
+    if let Some(to) = moved {
+        return to.strip_prefix(&now).map(|rest| current.join(rest).components().collect()).unwrap_or(to);
+    }
+    if orig.is_dir() && at != now {
+        orig
+    } else {
+        current.to_path_buf()
+    }
+}
+
 /// An existing conversation of a folder.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Conversation {
@@ -432,7 +464,7 @@ pub struct Conversation {
 
 /// claude's name for a folder's transcript dir: every non-alphanumeric char becomes `-`.
 pub(super) fn encode_cwd(cwd: &Path) -> String {
-    cwd.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
+    tf_core::folder::claude_dir_name(cwd)
 }
 
 pub(super) fn first_user_message(path: &Path) -> Option<String> {
@@ -461,11 +493,14 @@ pub(super) fn first_user_message(path: &Path) -> Option<String> {
     })
 }
 
-pub(super) fn recent_in(bases: &[PathBuf], cwd: &Path) -> Vec<Conversation> {
-    let enc = encode_cwd(cwd);
+pub(super) fn recent_in(bases: &[PathBuf], folders: &[PathBuf]) -> Vec<Conversation> {
+    // claude names the folder by its real path; keep the written one too
+    let mut encoded: Vec<String> = folders.iter().flat_map(|f| [encode_cwd(f), encode_cwd(&real_path(f))]).collect();
+    encoded.sort();
+    encoded.dedup();
     let mut files: Vec<(u64, PathBuf)> = vec![];
-    for b in bases {
-        let Ok(rd) = fs::read_dir(b.join("projects").join(&enc)) else { continue };
+    for (b, enc) in bases.iter().flat_map(|b| encoded.iter().map(move |e| (b, e))) {
+        let Ok(rd) = fs::read_dir(b.join("projects").join(enc)) else { continue };
         for e in rd.flatten() {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "jsonl") && p.file_stem().is_some_and(|s| is_uuid(&s.to_string_lossy())) {
@@ -484,10 +519,12 @@ pub(super) fn recent_in(bases: &[PathBuf], cwd: &Path) -> Vec<Conversation> {
         .collect()
 }
 
-/// The latest conversations claude has for a folder (newest first, at most 30). Conversations
-/// without a user message are left out.
-pub fn recent_conversations(cwd: &Path) -> Vec<Conversation> {
-    recent_in(&config_bases(), cwd)
+/// The latest conversations claude has for a project's folder and its former ones (newest first,
+/// at most 30). Conversations without a user message are left out.
+pub fn recent_conversations(p: &Project) -> Vec<Conversation> {
+    let mut folders = tf_core::folder::former_paths(&p.card.front);
+    folders.extend(p.path.clone());
+    recent_in(&config_bases(), &folders)
 }
 
 /// Best effort: is a claude process outside tf running this conversation? (a process has the
@@ -530,12 +567,27 @@ pub(super) fn start(project: &str, name: &str, cols: u16, rows: u16) -> Result<S
         return spawn(project, name, &shell(), vec!["-l".into()], &rec.dir, Some(file), cols, rows);
     }
     let p = tf_core::find_project(Some(project))?;
+    let (mut args, cwd) = session_plan(&p, name)?;
+    args.extend(["-n".into(), claude_title(project, name)]);
+    if let Ok(tf) = std::env::current_exe() {
+        args.extend(["--settings".into(), track_settings(&tf.to_string_lossy())]);
+    }
+    if let Some(h) = dirs_home() {
+        install_skill(&h.join(".claude/skills/taskflow"), &|m| slog(m));
+    }
+    let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| tf_core::settings::DEFAULT_MAIN_CMD.into());
+    let acct = account_for(project, name, &crate::accounts::load().0);
+    spawn_as(project, name, &cmd, args, &cwd, None, cols, rows, acct.as_ref())
+}
+
+/// The conversation arguments of a claude session and the folder it starts in.
+pub(super) fn session_plan(p: &Project, name: &str) -> Result<(Vec<String>, PathBuf)> {
+    let project = p.name.as_str();
     let cwd = p.path.clone().context("PROJECT.md has no path")?;
     if !cwd.is_dir() {
         bail!("project path does not exist: {}", cwd.display());
     }
     let mut args: Vec<String> = vec![];
-    let mut cwd = cwd;
     let resumed_id: String;
     if name == MAIN {
         let idf = session_id_file(project)?;
@@ -561,23 +613,11 @@ pub(super) fn start(project: &str, name: &str, cols: u16, rows: u16) -> Result<S
         resumed_id = if flag == "--resume" { e.id.clone() } else { String::new() };
         args.extend([flag.into(), e.id]);
     }
-    // a conversation started in another folder only resumes from that folder
-    if let Some(orig) = find_transcript(&resumed_id).and_then(|t| transcript_cwd(&t)) {
-        if orig.is_dir() && orig.canonicalize().ok() != cwd.canonicalize().ok() {
-            slog(&format!("{project}/{name}: conversation lives in {}, starting there", orig.display()));
-            cwd = orig;
-        }
+    let folder = conversation_folder(p, &cwd, find_transcript(&resumed_id).as_deref());
+    if folder != cwd {
+        slog(&format!("{project}/{name}: conversation starts in {}", folder.display()));
     }
-    args.extend(["-n".into(), claude_title(project, name)]);
-    if let Ok(tf) = std::env::current_exe() {
-        args.extend(["--settings".into(), track_settings(&tf.to_string_lossy())]);
-    }
-    if let Some(h) = dirs_home() {
-        install_skill(&h.join(".claude/skills/taskflow"), &|m| slog(m));
-    }
-    let cmd = p.card.front.get("main_cmd").unwrap_or_else(|| "claude".into());
-    let acct = account_for(project, name, &crate::accounts::load().0);
-    spawn_as(project, name, &cmd, args, &cwd, None, cols, rows, acct.as_ref())
+    Ok((args, folder))
 }
 
 pub(super) const SKILL: &str = include_str!("../../../../skill/taskflow/SKILL.md");

@@ -26,6 +26,7 @@ impl ClaudeRunner for RealClaude {
 
     fn spawn_detached(&self, exe: PathBuf, args: &[String], err: std::fs::File) -> Result<u32> {
         use std::os::unix::process::CommandExt;
+        super::procs::guard(exe.as_os_str()).context("failed to start tf run")?;
         let child = Command::new(exe)
             .args(args)
             .stdin(Stdio::null())

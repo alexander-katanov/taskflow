@@ -22,6 +22,8 @@ pub(super) struct Picker {
     /// `dir` and its entries that hold a .git (probed by load(), not while drawing)
     pub(super) here_git: bool,
     pub(super) git: std::collections::HashSet<String>,
+    /// the project whose folder is being changed; None: the new-project flow
+    pub(super) change: Option<String>,
 }
 
 impl Picker {
@@ -35,6 +37,7 @@ impl Picker {
             known,
             here_git: false,
             git: Default::default(),
+            change: None,
         };
         p.load();
         p
@@ -129,7 +132,10 @@ impl Picker {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(Color::Yellow))
-            .title(" New project — choose its folder ")
+            .title(match &self.change {
+                Some(name) => format!(" {name} — choose its new folder "),
+                None => " New project — choose its folder ".to_string(),
+            })
             .title_bottom(Line::from(" ↑↓ move · → / enter open · ← up · type to filter · ~ home · esc cancel ").dim());
         let inner = block.inner(r);
         f.render_widget(block, r);

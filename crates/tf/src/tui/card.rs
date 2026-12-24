@@ -207,11 +207,17 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Ve
     if let Some(b) = c.front.get("base").filter(|b| !b.is_empty()) {
         add(format!("base {b}"));
     }
-    if let Some(u) = c.front.get("lead_using").filter(|u| !u.is_empty()) {
-        let auto = if c.front.get("lead_using_auto").as_deref() == Some("yes") { " (auto)" } else { "" };
-        add(format!("lead {}{auto}", u.replace('/', " / ")));
+    let auto = c.front.get("lead_using_auto").as_deref() == Some("yes");
+    if let Some(l) = io.models.lead_label(c.front.get("lead_using").as_deref(), auto) {
+        add(l);
     } else if let Some(m) = c.front.get("lead_model") {
         add(format!("lead {m}"));
+    }
+    if let Some(w) = io.models.workers.get(&c.id()) {
+        add(format!("worker {}", tf_core::models::display(w)));
+    }
+    if let Some(r) = io.models.reviewer_label().filter(|_| c.parent().is_none()) {
+        add(format!("last reviewer {r}"));
     }
     if let Some(a) = &io.acct {
         add(format!("acct {a}"));
@@ -246,7 +252,7 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Ve
         add(format!("found in {fi}"));
     }
     // the author is a link (click / o): first line under the title
-    if let Some(l) = crate::ops::author_line(c) {
+    if let Some(l) = io.author.clone().or_else(|| crate::ops::author_line(c, &[])) {
         out.push(Line::styled(l, Style::new().fg(Color::Cyan).add_modifier(ratatui::style::Modifier::UNDERLINED)));
     }
     out.push(Line::from(meta));
@@ -282,7 +288,7 @@ pub(super) fn card_lines(t: &Tracker, c: &Card, width: usize, io: &CardIo) -> Ve
         for s in subs {
             let depth = s.id().matches('.').count();
             let sst = s.status();
-            let model_ = s.front.get("model").unwrap_or_default();
+            let model_ = io.models.worker(&s.id(), &s.front.get("model").unwrap_or_default());
             let att = s.front.get("attempts").filter(|a| a != "0").map(|a| format!(" #{a}")).unwrap_or_default();
             let mut spans = vec![
                 Span::raw("  ".repeat(depth)),

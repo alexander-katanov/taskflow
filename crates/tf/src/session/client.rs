@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 use super::*;
+use crate::adapters::wait::Waker;
 use crate::adapters::{Procs, RealProcs};
 
 // ---------- client ----------
@@ -142,27 +143,39 @@ pub struct Attached {
 
 impl Attached {
     pub fn open(project: &str, name: &str, cols: u16, rows: u16) -> Result<Attached> {
+        Self::open_waking(project, name, cols, rows, None)
+    }
+
+    /// `open`, waking `waker` after each event put in `rx`.
+    pub fn open_waking(project: &str, name: &str, cols: u16, rows: u16, waker: Option<Waker>) -> Result<Attached> {
         let mut c = connect()?;
         send(&mut c, b'A', json!({"project": project, "name": name, "cols": cols, "rows": rows}).to_string().as_bytes())?;
         let mut r = c.try_clone()?;
         let (tx, rx) = mpsc::channel();
+        let send_ev = move |ev| {
+            let sent = tx.send(ev).is_ok();
+            if let Some(w) = &waker {
+                w.wake();
+            }
+            sent
+        };
         std::thread::spawn(move || loop {
             let ev = match recv(&mut r) {
                 Ok((b'O', p)) => Event::Output(p),
                 Ok((b'S', p)) => Event::Snapshot(p),
                 Ok((b'X', p)) => {
                     let code = serde_json::from_slice::<Value>(&p).ok().and_then(|v| v.get("code").and_then(Value::as_i64));
-                    let _ = tx.send(Event::Exited(code));
+                    send_ev(Event::Exited(code));
                     return;
                 }
                 Ok((b'E', p)) => Event::Error(String::from_utf8_lossy(&p).into()),
                 Ok(_) => continue,
                 Err(_) => {
-                    let _ = tx.send(Event::Closed);
+                    send_ev(Event::Closed);
                     return;
                 }
             };
-            if tx.send(ev).is_err() {
+            if !send_ev(ev) {
                 return;
             }
         });
@@ -213,6 +226,14 @@ pub fn kill(project: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// How many sessions and terminals of a project are running (none without a server).
+pub fn running_in(project: &str) -> (usize, usize) {
+    if UnixStream::connect(socket_path()).is_err() {
+        return (0, 0);
+    }
+    (live().iter().filter(|s| s.project == project).count(), live_terminals().iter().filter(|s| s.project == project).count())
+}
+
 /// Stops every running session and terminal of a project (nothing to do without a server).
 pub fn stop_project(project: &str) {
     if UnixStream::connect(socket_path()).is_err() {
@@ -223,19 +244,13 @@ pub fn stop_project(project: &str) {
         .filter(|s| s.project == project)
         .map(|s| s.name)
         .chain(live_terminals().into_iter().filter(|s| s.project == project).map(|s| term_key(&s.name)));
-    for name in names.collect::<Vec<_>>() {
+    let mut names = names.collect::<Vec<_>>();
+    // the caller's own session goes last: claude may take its commands down with it
+    let own = std::env::var("TF_SESSION").ok().filter(|_| std::env::var("TF_PROJECT").is_ok_and(|p| p == project));
+    names.sort_by_key(|n| Some(n) == own.as_ref());
+    for name in names {
         let _ = request(b'K', json!({"project": project, "name": name}).to_string().as_bytes());
     }
-}
-
-/// Restarts a running session: the conversation continues (`--resume`), name and place stay.
-pub fn restart(project: &str, name: &str) -> Result<()> {
-    if !offer_server_restart()? {
-        return Ok(());
-    }
-    let pid = restart_request(project, name)?;
-    println!("{project}/{name}: restarted (pid {pid}), the conversation resumes");
-    Ok(())
 }
 
 /// Asks the server to restart one session; returns the new pid.
@@ -273,61 +288,6 @@ pub fn restart_server() -> Result<()> {
         std::thread::sleep(Duration::from_millis(50));
     }
     drop(connect()?);
-    Ok(())
-}
-
-/// CLI: if the server is older than this tf, say so and offer to restart it (y/N on a terminal).
-/// Returns Ok(true) when the server is up to date or was restarted.
-pub(super) fn offer_server_restart() -> Result<bool> {
-    let Some(info) = outdated_server() else { return Ok(true) };
-    use std::io::IsTerminal;
-    eprint!("{}: restart it now? Running sessions stop and resume on the next open [y/N] ", info.older_message());
-    if !std::io::stdin().is_terminal() {
-        eprintln!("\n(not a terminal: `tf session shutdown` restarts it)");
-        return Ok(false);
-    }
-    let mut a = String::new();
-    std::io::stdin().read_line(&mut a)?;
-    if !matches!(a.trim(), "y" | "Y" | "yes") {
-        return Ok(false);
-    }
-    let n = live_terminals().len();
-    restart_server()?;
-    println!("tf server restarted; sessions resume on the next open");
-    if n > 0 {
-        println!("{n} terminal(s) stopped too (they stay listed; open one to start a fresh shell)");
-    }
-    Ok(true)
-}
-
-/// Restarts every running session (`tf session restart --all`).
-pub fn restart_all() -> Result<()> {
-    if !offer_server_restart()? {
-        return Ok(());
-    }
-    let v = live();
-    let terms = live_terminals();
-    if v.is_empty() && terms.is_empty() {
-        println!("no sessions running");
-        return Ok(());
-    }
-    let mut failed = 0;
-    let all = v
-        .into_iter()
-        .map(|s| (s.project, s.name.clone(), s.name, ""))
-        .chain(terms.into_iter().map(|s| (s.project, term_key(&s.name), s.name, "terminal ")));
-    for (project, key, shown, kind) in all {
-        match restart_request(&project, &key) {
-            Ok(pid) => println!("{project}/{kind}{shown}: restarted (pid {pid})"),
-            Err(e) => {
-                failed += 1;
-                eprintln!("{project}/{kind}{shown}: {e:#}");
-            }
-        }
-    }
-    if failed > 0 {
-        bail!("{failed} session(s) not restarted");
-    }
     Ok(())
 }
 

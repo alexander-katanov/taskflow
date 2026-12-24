@@ -16,6 +16,7 @@ pub(super) enum Ctx {
     /// a session is open in the right pane
     SessionPane,
     Settings,
+    General,
     Tools,
     Form,
     Dialog,
@@ -30,11 +31,12 @@ pub(super) const CTXS: &[(Ctx, &str)] = &[
     (Ctx::Sessions, "Sessions list"),
     (Ctx::MainRow, "Main session row"),
     (Ctx::SessionPane, "Inside an open session"),
-    (Ctx::Settings, "Project settings (e)"),
+    (Ctx::Settings, "Project settings (e): this project only"),
+    (Ctx::General, "General settings (S): all projects"),
     (Ctx::Tools, "Tools screen (settings, Tools tab)"),
     (Ctx::Form, "Task form (n, E)"),
     (Ctx::Dialog, "Input boxes and confirmations"),
-    (Ctx::Picker, "Folder picker (i)"),
+    (Ctx::Picker, "Folder picker (i; the folder row of project settings)"),
     (Ctx::Help, "This page"),
 ];
 
@@ -110,12 +112,16 @@ pub(super) const KEYS: &[Key] = &[
     key(Board, "Home / End", "", "first / last", "jump to the first / last row"),
     key(Board, "PgUp / PgDn, J K, space", "JK ", "scroll", "scroll the card or the log on the right"),
     key(Board, "enter", "", "open", "open the selected task's card (or the selected session)"),
-    key(Board, "tab / shift+tab, 1–9", "123456789", "project", "switch to the next / previous project, or to project number N"),
+    key(Board, "tab / shift+tab, 1–9", "123456789", "project", "switch to the next / previous project, or to project number N (of the open groups)"),
+    key(Board, "F", "F", "favorite", "mark / unmark the current project as a favorite (listed under FAVORITES)"),
+    key(Board, "g then f / p / a", "g", "groups", "open / close the favorites / projects / archived group of the spaces box (also: click its header); an archived project is read only, bring it back with `tf project restore <name>`"),
     key(Board, "n", "n", "new task", "file a new task (the task form: title first, created in Backlog)").bar(8),
     key(Board, "b", "b", "backlog", "show / hide the Backlog group"),
     key(Board, "d", "d", "closed", "show / hide the closed (done / failed / cancelled) tasks"),
     key(Board, "i", "i", "new project", "add a project: pick its folder, then name it (also: the [+] next to 'spaces')").button(),
-    key(Board, "e", "e", "settings", "project settings: models, effort, auto model, tools"),
+    key(Board, "e", "e", "settings", "project settings (this project only): models, effort, auto model, tools"),
+    key(Board, "S", "S", "general settings", "general settings for all projects: defaults, tools, accounts"),
+    key(Board, "ctrl+a", "", "archive project", "archive the current project: asks first, refuses while work is in progress; bring it back with `tf project restore <name>`"),
     key(Board, "ctrl+x", "", "remove project", "remove the current project from tf: asks first, refuses while work is in progress; its data moves to removed/ (also: ✕ on its row in the spaces box)"),
     key(Board, "D", "D", "dispatcher on/off", "turn the dispatcher on or off (the thing that starts leads); also: click its label in the spaces box").button(),
     key(Board, "c / ctrl+]", "c", "main session", "show / hide the main session (an interactive claude)"),
@@ -158,13 +164,24 @@ pub(super) const KEYS: &[Key] = &[
     // ---- settings
     key(Settings, "↑ ↓ / j k", "jk", "row", "select a setting"),
     key(Settings, "← → / h l / space", "hl ", "change", "change the value of the row"),
-    key(Settings, "tab / shift+tab, g a t v", "gatv", "tab", "General · Auto model · Tools · Accounts"),
-    key(Settings, "n / x / c (Accounts tab)", "nxc", "account", "new / remove / chrome flag of the selected account"),
-    key(Settings, "esc / enter / q / e", "qe", "close", "close the settings"),
+    key(Settings, "enter", "", "type", "type the value of a text / list / number row"),
+    key(Settings, "enter on folder", "", "folder", "change the project folder: pick it, then y confirms (esc cancels)"),
+    key(Settings, "x", "x", "general default", "remove the project's value: back to the general default"),
+    key(Settings, "tab / shift+tab, g a t", "gat", "tab", "Project · Auto model · Tools"),
+    key(Settings, "esc / enter / q / e", "qe", "close", "close the project settings"),
+    // ---- general settings
+    key(General, "↑ ↓ / j k", "jk", "row", "select a general setting"),
+    key(General, "← → / h l / space", "hl ", "change", "change a general value (saved at once)"),
+    key(General, "enter", "", "type", "type a general text / list / number value, or edit the account"),
+    key(General, "x", "x", "unset", "remove the value from config.yml (Accounts tab: remove the account)"),
+    key(General, "tab / shift+tab, g t v", "gtv", "tab", "General · Tools · Accounts"),
+    key(General, "n / c (Accounts tab)", "nc", "account", "new account / chrome flag of the selected one"),
+    key(General, "esc / q / S", "qS", "close", "close the general settings"),
     // ---- tools
     key(Tools, "↑ ↓ / j k, ← → / h l", "jkhl", "move", "move over the tool rows and role columns"),
     key(Tools, "space / enter", " ", "toggle", "turn the tool on or off for the role"),
-    key(Tools, "u", "u", "reset", "reset to the defaults (asks first)"),
+    key(Tools, "x", "x", "default", "remove the role's line: back to the value below it"),
+    key(Tools, "u", "u", "unused", "turn off the tools unused for 30 days (asks first)"),
     key(Tools, "esc / q / t", "qt", "close", "back to the settings"),
     // ---- task form
     key(Form, "tab / shift+tab", "", "tab", "switch Settings / Description"),
@@ -295,6 +312,7 @@ mod tests {
     fn every_handled_key_is_in_the_table_and_back() {
         same("keys.rs", include_str!("keys.rs"), &[Board, Task, Sessions, MainRow, Help]);
         same("settings.rs", include_str!("settings.rs"), &[Settings]);
+        same("general.rs", include_str!("general.rs"), &[General]);
         same("toolsui.rs", include_str!("toolsui.rs"), &[Tools]);
     }
 

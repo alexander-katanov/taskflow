@@ -3,19 +3,7 @@
 use tf_core::front::Front;
 
 pub const RISKS: &[&str] = &["low", "medium", "high"];
-/// Model choices of a matrix cell: `default` means the project's `lead_model`.
-pub const CELL_MODELS: &[&str] = &["default", "haiku", "sonnet", "opus"];
-
-/// Built-in value of a matrix cell, for the keys `auto_<risk>_model` / `auto_<risk>_effort`.
-pub fn cell_default(key: &str) -> Option<&'static str> {
-    Some(match key {
-        "auto_low_model" | "auto_medium_model" => "sonnet",
-        "auto_high_model" => "opus",
-        "auto_low_effort" => "low",
-        "auto_medium_effort" | "auto_high_effort" => "medium",
-        _ => return None,
-    })
-}
+pub use tf_core::settings::cell_default;
 
 pub fn is_on(project: &Front) -> bool {
     project.get("lead_model_auto").as_deref() == Some("on")
@@ -49,7 +37,9 @@ impl Pick {
 /// pinned on the task (`lead_*_pinned`) / the matrix row of the task's risk (auto on) / the task's
 /// lead_model and lead_effort (a copy of the project's at creation) / the project's.
 pub fn pick(project: &Front, card: &Front, cli_model: Option<&str>) -> Pick {
-    let base_model = real(card.get("lead_model")).or_else(|| real(project.get("lead_model"))).unwrap_or_else(|| "opus".into());
+    let base_model = real(card.get("lead_model"))
+        .or_else(|| real(project.get("lead_model")))
+        .unwrap_or_else(|| tf_core::settings::DEFAULT_LEAD_MODEL.into());
     let base_effort = real(card.get("lead_effort")).or_else(|| real(project.get("lead_effort")));
     let risk = card.get("risk").unwrap_or_default();
     let row = (is_on(project) && RISKS.contains(&risk.as_str())).then_some(risk);

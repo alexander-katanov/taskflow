@@ -12,8 +12,10 @@ pub(super) enum Overlay {
     UpdateInfo,
     /// the one-line question / text box at the bottom
     Input(Input),
-    /// the folder picker of the new-project flow
+    /// the folder picker of the new-project flow and of a folder change
     Picker(Picker),
+    /// the confirmation of a project's folder change
+    Folder(Box<ops::FolderPlan>),
     /// the dispatcher filter list (f): the choices and the cursor
     DispPick((Vec<dispatch_events::LogFilter>, usize)),
     /// the search input at the bottom of the dispatcher pane (/); the query is `App::disp_search`
@@ -22,6 +24,8 @@ pub(super) enum Overlay {
     Form(Box<Form>),
     /// project settings: the selected row (the tab and its state are in `App::settings_*`)
     Settings(usize),
+    /// general settings (S): the selected row of its General tab
+    General(usize),
     /// the tools screen (t in settings): on top of settings
     Tools(Box<ToolsView>),
 }
@@ -32,10 +36,12 @@ pub(super) enum OverlayKind {
     UpdateInfo,
     Input,
     Picker,
+    Folder,
     DispPick,
     DispSearch,
     Form,
     Settings,
+    General,
     Tools,
 }
 
@@ -46,10 +52,12 @@ impl Overlay {
             Overlay::UpdateInfo => OverlayKind::UpdateInfo,
             Overlay::Input(_) => OverlayKind::Input,
             Overlay::Picker(_) => OverlayKind::Picker,
+            Overlay::Folder(_) => OverlayKind::Folder,
             Overlay::DispPick(_) => OverlayKind::DispPick,
             Overlay::DispSearch => OverlayKind::DispSearch,
             Overlay::Form(_) => OverlayKind::Form,
             Overlay::Settings(_) => OverlayKind::Settings,
+            Overlay::General(_) => OverlayKind::General,
             Overlay::Tools(_) => OverlayKind::Tools,
         }
     }
@@ -143,6 +151,18 @@ impl App {
         match self.overlays.iter_mut().find_map(|o| if let Overlay::Settings(r) = o { Some(r) } else { None }) {
             Some(r) => *r = row,
             None => self.overlays.push(Overlay::Settings(row)),
+        }
+    }
+
+    pub(super) fn general(&self) -> Option<usize> {
+        self.overlays.iter().find_map(|o| if let Overlay::General(r) = o { Some(*r) } else { None })
+    }
+
+    /// Like `set_settings`, for the general screen.
+    pub(super) fn set_general(&mut self, row: usize) {
+        match self.overlays.iter_mut().find_map(|o| if let Overlay::General(r) = o { Some(r) } else { None }) {
+            Some(r) => *r = row,
+            None => self.overlays.push(Overlay::General(row)),
         }
     }
 

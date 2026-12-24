@@ -206,7 +206,7 @@ pub fn collect(dir: &Path, recs: &[Rec], since: &str) -> Result<Vec<String>> {
     ));
     let mut pdir = dir.join("projects");
     fs::create_dir_all(&pdir)?;
-    for p in tf_core::list_projects().unwrap_or_default() {
+    for p in tf_core::list_all_projects().unwrap_or_default() {
         let repos = p.path.as_ref().map(|x| crate::run::detect_repos(x).len()).unwrap_or(0);
         info.push_str(&format!("project {}: {repos} repos\n", p.name));
         let fm = frontmatter(&fs::read_to_string(p.dir.join("PROJECT.md")).unwrap_or_default());

@@ -32,7 +32,8 @@ impl App {
             return;
         }
         // the same key shows and hides the main session
-        if is_toggle_key(&k) && !matches!(top, Some(OverlayKind::Picker | OverlayKind::Input | OverlayKind::Form)) {
+        use OverlayKind::{Folder, Form, Input, Picker};
+        if is_toggle_key(&k) && !matches!(top, Some(Picker | Input | Form | Folder)) {
             self.open_session();
             return;
         }
@@ -43,14 +44,26 @@ impl App {
             // the tools screen is on top of settings; its confirm (u) is on top of it
             Some(OverlayKind::Tools) => return self.tools_key(k),
             Some(OverlayKind::Settings) => return self.settings_key(k),
+            Some(OverlayKind::General) => return self.general_key(k),
             Some(OverlayKind::Picker) => return self.picker_key(k),
+            Some(OverlayKind::Folder) => return self.folder_key(k),
             // also an account text asked from the Accounts tab of settings
             Some(OverlayKind::Input) => return self.on_input_key(k),
             _ => {}
         }
+        if std::mem::take(&mut self.pending_g) {
+            return self.group_key(k);
+        }
+        if self.refuse_archived_key(&k) {
+            return;
+        }
         // with a session row selected the task keys have nothing to act on
         let sel = if self.sel_sess.is_some() { None } else { self.sel.clone() };
         let status = self.card().map(|c| c.status()).unwrap_or_default();
+        // returns: a plain `a` below answers the selected task. Inside a session ctrl+a never gets here.
+        if k.modifiers.contains(KeyModifiers::CONTROL) && k.code == KeyCode::Char('a') {
+            return self.ask_archive_project(self.cur);
+        }
         match k.code {
             KeyCode::Char('q') => self.quit = true,
             KeyCode::Char('?') => self.push_overlay(Overlay::Help(0)),
@@ -59,9 +72,11 @@ impl App {
             KeyCode::Down | KeyCode::Char('j') => self.move_sel(1),
             KeyCode::Home => self.move_sel(-10_000),
             KeyCode::End => self.move_sel(10_000),
-            KeyCode::Tab => self.switch_project((self.cur + 1) % self.spaces.len().max(1)),
-            KeyCode::BackTab => self.switch_project((self.cur + self.spaces.len().max(1) - 1) % self.spaces.len().max(1)),
-            KeyCode::Char(c @ '1'..='9') => self.switch_project(c as usize - '1' as usize),
+            KeyCode::Tab => self.tab_project(true),
+            KeyCode::BackTab => self.tab_project(false),
+            KeyCode::Char(c @ '1'..='9') => self.nth_project(c as usize - '1' as usize),
+            KeyCode::Char('F') => self.toggle_favorite(),
+            KeyCode::Char('g') => self.start_group_key(),
             KeyCode::Enter if self.sel_sess.is_some() => self.open_session(),
             KeyCode::Enter => {
                 self.view = View::Card;
@@ -108,6 +123,7 @@ impl App {
             KeyCode::Char('i') => self.open_project_picker(),
             KeyCode::Char('c') => self.open_session(),
             KeyCode::Char('D') => self.toggle_dispatcher(),
+            KeyCode::Char('S') => self.open_general(),
             KeyCode::Char('e') if self.spaces.is_empty() => self.no_project(),
             KeyCode::Char('e') => {
                 self.set_settings(0);
@@ -247,7 +263,11 @@ impl App {
             PickerResult::Stay => {}
             PickerResult::Cancel => self.close_overlay(OverlayKind::Picker),
             PickerResult::Chosen(dir) => {
+                let change = p.change.clone();
                 self.close_overlay(OverlayKind::Picker);
+                if let Some(project) = change {
+                    return self.confirm_folder(&project, &dir);
+                }
                 let name: String = dir
                     .file_name()
                     .map(|n| n.to_string_lossy().to_string())

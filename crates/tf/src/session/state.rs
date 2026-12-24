@@ -208,6 +208,11 @@ pub fn extras(project: &str) -> Result<Vec<Extra>> {
     read_extras(&extras_file(project)?)
 }
 
+/// `extras` for a caller that has the project's folder already.
+pub fn extras_in(project_dir: &Path) -> Result<Vec<Extra>> {
+    read_extras(&project_dir.join("sessions.json"))
+}
+
 /// Adds an extra session (empty or no name = `session N`); returns its name. Nothing is started
 /// until the first attach.
 ///
@@ -300,9 +305,14 @@ pub fn account_for(project: &str, name: &str, accs: &[crate::accounts::Account])
     account_of(recorded_account(project, name).as_deref(), accs)
 }
 
-/// Account name to show next to a session, only with several accounts.
-pub fn account_label(project: &str, name: &str, accs: &[crate::accounts::Account]) -> Option<String> {
-    account_for(project, name, accs).map(|a| a.name)
+/// Account name to show next to a session, only with several accounts. Takes the project's
+/// folder: the display refresh has it loaded and must not read every PROJECT.md to find it.
+pub fn account_label(project_dir: &Path, name: &str, accs: &[crate::accounts::Account]) -> Option<String> {
+    if accs.len() <= 1 {
+        return None;
+    }
+    let recorded = read_accounts(&project_dir.join("session_accounts.json")).remove(name);
+    account_of(recorded.as_deref(), accs).map(|a| a.name)
 }
 
 // ---------- terminals: registry ----------
@@ -318,17 +328,6 @@ pub fn claude_id(project: &str, name: &str) -> Option<String> {
         return Some(s.trim().to_string()).filter(|s| !s.is_empty());
     }
     extras(project).ok()?.into_iter().find(|e| e.name == name).map(|e| e.id).filter(|s| !s.is_empty())
-}
-
-/// Every conversation id this session has had (earlier ones first, the current one last).
-pub fn claude_ids(project: &str, name: &str) -> Vec<String> {
-    let mut v: Vec<String> = if name == MAIN {
-        session_id_file(project).ok().map(|f| read_history(&history_file(&f))).unwrap_or_default()
-    } else {
-        extras(project).ok().and_then(|l| l.into_iter().find(|e| e.name == name)).map(|e| e.ids).unwrap_or_default()
-    };
-    v.extend(claude_id(project, name));
-    v
 }
 
 /// Earlier ids of the main session: `main-session-ids`, one per line (next to `main-session`).
@@ -519,9 +518,25 @@ pub(super) fn forget_terminal(path: &Path, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Gives saved terminals a new folder where `to` names one.
+pub fn move_terminals(path: &Path, to: &dyn Fn(&Path) -> Option<PathBuf>) -> Result<()> {
+    let mut list = read_terminals(path)?;
+    let mut changed = false;
+    for t in &mut list {
+        if let Some(d) = to(&t.dir) {
+            t.dir = d;
+            changed = true;
+        }
+    }
+    if changed {
+        write_terminals(path, &list)?;
+    }
+    Ok(())
+}
+
 /// The terminals of a project, in creation order (running or not).
-pub fn terminals(project: &str) -> Result<Vec<Terminal>> {
-    read_terminals(&terminals_file(project)?)
+pub fn terminals_in(project_dir: &Path) -> Result<Vec<Terminal>> {
+    read_terminals(&project_dir.join("terminals.json"))
 }
 
 /// Adds a terminal (no name = `terminal N`, no folder = the project path; the folder must exist);

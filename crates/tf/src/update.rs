@@ -11,7 +11,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tf_core::store::home;
 
-pub const DEFAULT_REPO: &str = "alexander-katanov/taskflow";
+pub const DEFAULT_REPO: &str = tf_core::settings::DEFAULT_UPDATE_REPO;
 const DAY: u64 = 24 * 3600;
 
 /// What the cache holds.
@@ -213,12 +213,15 @@ pub fn check_with(enabled: bool, force: bool, now: u64, fetch: impl FnOnce() -> 
     if !enabled {
         return false;
     }
-    let mut c = read_cache();
-    if !force && c.checked_at != 0 && now < c.checked_at + DAY {
+    let checked_at = read_cache().checked_at;
+    if !force && checked_at != 0 && now < checked_at + DAY {
         return false;
     }
+    let release = fetch();
+    // read again: the request takes seconds, and a dismiss made meanwhile must survive
+    let mut c = read_cache();
     c.checked_at = now;
-    if let Some(r) = fetch() {
+    if let Some(r) = release {
         c.latest = r.version;
         c.url = r.url;
         c.title = r.title;
@@ -231,7 +234,9 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Starts the once-a-day check in the background; returns at once.
 pub fn spawn_check() {
-    if !enabled() || RUNNING.swap(true, Ordering::SeqCst) {
+    // unit tests build Apps, whose refresh lands here: a background thread would call GitHub and
+    // rewrite update.json in whichever TASKFLOW_HOME another test has set by then
+    if cfg!(test) || !enabled() || RUNNING.swap(true, Ordering::SeqCst) {
         return;
     }
     let c = read_cache();
@@ -556,6 +561,17 @@ mod tests {
         assert!(available().is_some(), "-V still says so");
         check_with(true, true, 5, || Some(rel("10.0.0")));
         assert_eq!(to_show().map(|r| r.version), Some("10.0.0".into()));
+
+        // a dismiss made while the request runs survives, with a release and without one
+        for (now, answer) in [(10, Some(rel("10.0.0"))), (11, None)] {
+            dismiss("");
+            check_with(true, true, now, || {
+                dismiss("10.0.0");
+                answer
+            });
+            assert_eq!((read_cache().dismissed.as_str(), read_cache().checked_at), ("10.0.0", now));
+            assert!(to_show().is_none());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

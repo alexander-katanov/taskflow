@@ -7,10 +7,8 @@ use anyhow::Result;
 use tf_core::front::Front;
 use tf_core::{Card, Tracker};
 
-pub const DEFAULT_LADDER: &str = "sonnet:low, sonnet:high, opus:medium, opus:high";
-pub const DEFAULT_MAX_ROUNDS: u32 = 4;
-const MODEL_RANK: &[&str] = &["haiku", "sonnet", "opus", "fable"];
-const EFFORT_RANK: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+use tf_core::settings::{self, EFFORT_RANK, MODEL_RANK};
+pub use tf_core::settings::{DEFAULT_LADDER, DEFAULT_MAX_ROUNDS};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
@@ -53,10 +51,7 @@ pub fn step_up(ladder: &[Step], unavailable: &[String], cur: &Step) -> Option<St
 }
 
 fn setting(project: &Front, key: &str) -> Option<String> {
-    if project.lines().iter().any(|l| l.starts_with(&format!("{key}:"))) {
-        return Some(project.get(key).unwrap_or_default());
-    }
-    stats::config_get(key)
+    settings::configured(Some(project), &stats::config_get, key).and_then(|e| e.value)
 }
 
 fn max_rounds(project: &Front) -> u32 {

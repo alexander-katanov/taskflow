@@ -9,40 +9,14 @@ use crate::stats;
 use std::fs;
 use std::path::Path;
 use tf_core::front::Front;
+use tf_core::settings;
 
-/// A lead can't work without these (tf runs through Bash, subagents through Agent, SendMessage continues a worker). ToolSearch:
-/// turning it off loads every deferred tool into the context up front (measured +12k tokens).
-pub const LEAD_PROTECTED: &[&str] = &["Bash", "Read", "Edit", "Write", "Grep", "Glob", "Agent", "ToolSearch", "SendMessage"];
+pub use tf_core::settings::{parse_list, LEAD_PROTECTED};
 
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RoleOff {
     pub tools: Vec<String>,
     pub skills_on: bool,
-}
-
-pub fn parse_list(v: &str) -> Vec<String> {
-    let v = v.trim().trim_start_matches('[').trim_end_matches(']');
-    let mut out: Vec<String> = Vec::new();
-    for s in v.split(',') {
-        let s = s.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string();
-        if !s.is_empty() && !out.contains(&s) {
-            out.push(s);
-        }
-    }
-    out
-}
-
-fn has_key(front: &Front, key: &str) -> bool {
-    let pfx = format!("{key}:");
-    front.lines().iter().any(|l| l.starts_with(&pfx))
-}
-
-/// Raw value of `key`: project front first (present even if empty wins), then the machine config.
-fn lookup(front: &Front, key: &str, cfg: &dyn Fn(&str) -> Option<String>) -> Option<String> {
-    if has_key(front, key) {
-        return Some(front.get(key).unwrap_or_default());
-    }
-    cfg(key)
 }
 
 fn skills_value(v: &str) -> bool {
@@ -51,19 +25,9 @@ fn skills_value(v: &str) -> bool {
 
 /// Pure core of `resolve`, with the machine config injected.
 pub fn resolve_with(front: &Front, role: &str, cfg: &dyn Fn(&str) -> Option<String>) -> RoleOff {
-    let mut key_role = role;
-    let mut tools_raw = lookup(front, &format!("{key_role}_tools_off"), cfg);
-    let mut skills_raw = lookup(front, &format!("{key_role}_skills"), cfg);
-    if role == "reviewer" {
-        // reviewer falls back to the worker's settings when its own key is unset
-        key_role = "worker";
-        if tools_raw.is_none() {
-            tools_raw = lookup(front, &format!("{key_role}_tools_off"), cfg);
-        }
-        if skills_raw.is_none() {
-            skills_raw = lookup(front, &format!("{key_role}_skills"), cfg);
-        }
-    }
+    let lookup = |key: String| settings::configured(Some(front), cfg, &key).and_then(|e| e.value);
+    let tools_raw = lookup(format!("{role}_tools_off"));
+    let skills_raw = lookup(format!("{role}_skills"));
     RoleOff {
         tools: tools_raw.map(|v| parse_list(&v)).unwrap_or_default(),
         skills_on: skills_raw.map(|v| skills_value(&v)).unwrap_or(true),

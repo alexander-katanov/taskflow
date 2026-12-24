@@ -3,7 +3,7 @@
 
 use crate::adapters::{Procs, RealProcs};
 use crate::daemon;
-use crate::session::{self, LiveSession, ServerInfo};
+use crate::session::{self, Activity, LiveSession, ServerInfo};
 use anyhow::{bail, Result};
 use std::time::{Duration, Instant};
 
@@ -27,26 +27,177 @@ pub fn plan_dispatcher(installed: bool, pid: Option<u32>) -> DispatcherPlan {
     }
 }
 
+/// Sessions ("project/name") a restart would cut something off in, by what it would cut.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Active {
+    pub busy: Vec<String>,
+    /// turn over, a background command still runs
+    pub background: Vec<String>,
+}
+
+impl Active {
+    pub fn is_empty(&self) -> bool {
+        self.busy.is_empty() && self.background.is_empty()
+    }
+}
+
+pub fn active(live: &[LiveSession], activity: &dyn Fn(&LiveSession) -> Activity) -> Active {
+    let mut a = Active::default();
+    for s in live {
+        let name = format!("{}/{}", s.project, s.name);
+        match activity(s) {
+            Activity::Free => {}
+            Activity::Background => a.background.push(name),
+            Activity::Busy => a.busy.push(name),
+        }
+    }
+    a
+}
+
+/// What the user agreed to lose.
+#[derive(Clone, Debug, Default)]
+pub struct Consent {
+    /// `--force`: everything
+    pub force: bool,
+    /// `--stop-background`: every background command
+    pub all_background: bool,
+    /// the sessions a TUI question named and the user accepted. A session that changed state after
+    /// the question is not covered: it is skipped, never cut.
+    pub accepted: Active,
+}
+
+impl Consent {
+    /// The part of `now` the user did not agree to.
+    pub fn refused(&self, now: &Active) -> Active {
+        if self.force {
+            return Active::default();
+        }
+        let ok = &self.accepted;
+        Active {
+            busy: now.busy.iter().filter(|n| !ok.busy.contains(n)).cloned().collect(),
+            // whoever agreed to cut a turn also agreed to what is left of it
+            background: now
+                .background
+                .iter()
+                .filter(|n| !self.all_background && !ok.background.contains(n) && !ok.busy.contains(n))
+                .cloned()
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub enum ServerPlan {
     NotRunning,
     UpToDate,
-    Shutdown,
-    /// busy main sessions ("project/name"): not shut down without --force
-    SkipBusy(Vec<String>),
+    /// `stops`: sessions whose background command the shutdown ends
+    Shutdown {
+        stops: Vec<String>,
+    },
+    /// not shut down: these were not agreed to
+    Skip(Active),
 }
 
-pub fn plan_server(info: Option<&ServerInfo>, live: &[LiveSession], force: bool, busy: &dyn Fn(&LiveSession) -> bool) -> ServerPlan {
+pub fn plan_server(
+    info: Option<&ServerInfo>,
+    live: &[LiveSession],
+    consent: &Consent,
+    activity: &dyn Fn(&LiveSession) -> Activity,
+) -> ServerPlan {
     let Some(info) = info else { return ServerPlan::NotRunning };
     if !info.outdated() {
         return ServerPlan::UpToDate;
     }
-    let busy: Vec<String> = live.iter().filter(|s| busy(s)).map(|s| format!("{}/{}", s.project, s.name)).collect();
-    if busy.is_empty() || force {
-        ServerPlan::Shutdown
+    let now = active(live, activity);
+    let refused = consent.refused(&now);
+    if refused.is_empty() {
+        ServerPlan::Shutdown { stops: now.background }
     } else {
-        ServerPlan::SkipBusy(busy)
+        ServerPlan::Skip(refused)
     }
+}
+
+/// The outcome of the session server part.
+#[derive(Debug, Default, PartialEq)]
+pub struct ServerResult {
+    /// the summary line
+    pub line: String,
+    /// sessions that kept the server on the old build (empty: not skipped)
+    pub skipped: Active,
+    /// sessions whose background command was stopped (dry run: would be)
+    pub stopped: Vec<String>,
+}
+
+fn server_result(plan: ServerPlan, dry: bool) -> ServerResult {
+    let mut r = ServerResult::default();
+    r.line = match plan {
+        ServerPlan::NotRunning => "session server: not running (starts on the next session open)".into(),
+        ServerPlan::UpToDate => format!("session server: already on this build ({NOW})"),
+        ServerPlan::Skip(a) => {
+            let line = skipped_line(&a);
+            r.skipped = a;
+            line
+        }
+        ServerPlan::Shutdown { stops } => {
+            let mut line: String = if dry {
+                "session server: would shut down (sessions resume on the next open)".into()
+            } else {
+                "session server: shut down; sessions resume on the next open, on the new build".into()
+            };
+            if dry && !stops.is_empty() {
+                line.push_str(&format!("; would stop the background commands of: {}", stops.join(", ")));
+            }
+            r.stopped = stops;
+            line
+        }
+    };
+    r
+}
+
+/// The part of a restart question that says what is lost, busy and background commands apart
+/// (TUI and `tf session restart`).
+pub fn losses_text(a: &Active) -> String {
+    let mut q = String::new();
+    if !a.busy.is_empty() {
+        q.push_str(&format!(" Busy, the turn in progress is cut: {}.", a.busy.join(", ")));
+    }
+    if !a.background.is_empty() {
+        q.push_str(&format!(" Background command stops (claude does not start it again): {}.", a.background.join(", ")));
+    }
+    q
+}
+
+/// "busy mid-turn: a; background command running in: b" (only the kinds there are).
+pub fn running_text(a: &Active) -> String {
+    let mut v = vec![];
+    if !a.busy.is_empty() {
+        v.push(format!("busy mid-turn: {}", a.busy.join(", ")));
+    }
+    if !a.background.is_empty() {
+        v.push(format!("background command running in: {}", a.background.join(", ")));
+    }
+    v.join("; ")
+}
+
+/// What to tell after a restart that cut turns.
+pub fn cut_text(cut: &[String]) -> String {
+    format!("turns in progress cut in: {}", cut.join(", "))
+}
+
+fn skipped_line(a: &Active) -> String {
+    let what = running_text(a);
+    if a.busy.is_empty() {
+        return format!(
+            "session server: skipped, {what} (a restart stops it and claude does not start it again; to restart anyway use --stop-background)"
+        );
+    }
+    let how = if a.background.is_empty() { "--force" } else { "--force, which also stops the background commands" };
+    format!("session server: skipped, {what} (wait for the turn to end, or use {how})")
+}
+
+/// What to tell after a restart that stopped background commands.
+pub fn stopped_text(stopped: &[String]) -> String {
+    format!("background commands stopped in: {} (ask claude there to start them again)", stopped.join(", "))
 }
 
 /// What the dispatcher part does to the system; faked in tests.
@@ -171,34 +322,30 @@ pub fn old_parts(dispatcher_old: bool, server_old: bool) -> Vec<&'static str> {
     v
 }
 
-/// True for a restart summary line of a part that was left on the old build on purpose.
-pub fn is_skipped(line: &str) -> bool {
-    line.contains(": skipped,")
-}
-
-/// The busy sessions named in a skipped "session server" line (empty for any other line).
-pub fn skipped_busy(line: &str) -> Vec<String> {
-    let Some(rest) = line.split("busy mid-turn: ").nth(1) else { return vec![] };
-    let names = rest.split(" (").next().unwrap_or("");
-    names.split(", ").filter(|s| !s.is_empty()).map(String::from).collect()
-}
-
-/// The banner line for the old parts; None when nothing is old. `skipped`: busy sessions the last
-/// restart left alone (the banner then says why and that a click forces).
-pub fn banner_text(parts: &[&str], skipped: &[String], tui_old: Option<&str>) -> Option<String> {
+/// The banner line for the old parts; None when nothing is old. `skipped`: sessions the last
+/// restart left alone (the banner then says why).
+pub fn banner_text(parts: &[&str], skipped: &Active, tui_old: Option<&str>) -> Option<String> {
     if parts.is_empty() {
         // nothing to restart: if this TUI is the old one, only the user can fix that
         return tui_old.map(|b| format!("⟳ tf updated ({b}): this TUI is old: press q and reopen tf"));
     }
     if !skipped.is_empty() && parts.contains(&"sessions") {
-        return Some(format!("⟳ sessions skipped: {} busy: click to force restart", skipped.join(", ")));
+        let mut why = vec![];
+        if !skipped.busy.is_empty() {
+            why.push(format!("busy: {}", skipped.busy.join(", ")));
+        }
+        if !skipped.background.is_empty() {
+            why.push(format!("background command: {}", skipped.background.join(", ")));
+        }
+        let click = if skipped.busy.is_empty() { "click to restart" } else { "click to force restart" };
+        return Some(format!("⟳ sessions skipped, {}: {click}", why.join("; ")));
     }
     Some(format!("⟳ tf updated ({NOW}): {} {} old: click here to restart", parts.join(", "), if parts.len() == 1 { "is" } else { "are" }))
 }
 
-/// "project/name" of every main session that is mid-turn right now.
-pub fn busy_sessions() -> Vec<String> {
-    session::live().iter().filter(|s| s.is_busy()).map(|s| format!("{}/{}", s.project, s.name)).collect()
+/// The sessions that are busy or run a background command right now.
+pub fn active_sessions() -> Active {
+    active(&session::live(), &|s| s.activity())
 }
 
 /// Restarts the dispatcher for real (used by the TUI); returns the summary line.
@@ -206,29 +353,22 @@ pub fn restart_dispatcher_now() -> Result<String> {
     restart_dispatcher(&Real, false, Duration::from_secs(10))
 }
 
-/// Restarts the session server (skips busy sessions unless `force`); returns the summary line.
-pub fn restart_server_now(force: bool) -> Result<String> {
-    restart_server(false, force)
+/// Restarts the session server, unless that would cut more than `consent` covers.
+pub fn restart_server_now(consent: &Consent) -> Result<ServerResult> {
+    restart_server(false, consent)
 }
 
-fn restart_server(dry: bool, force: bool) -> Result<String> {
+fn restart_server(dry: bool, consent: &Consent) -> Result<ServerResult> {
     let info = session::server_info();
     let live = if info.is_some() { session::live() } else { vec![] };
-    Ok(match plan_server(info.as_ref(), &live, force, &|s| s.is_busy()) {
-        ServerPlan::NotRunning => "session server: not running (starts on the next session open)".into(),
-        ServerPlan::UpToDate => format!("session server: already on this build ({NOW})"),
-        ServerPlan::SkipBusy(b) => {
-            format!("session server: skipped, busy mid-turn: {} (wait for the turn to end, or use --force)", b.join(", "))
-        }
-        ServerPlan::Shutdown if dry => "session server: would shut down (sessions resume on the next open)".into(),
-        ServerPlan::Shutdown => {
-            session::shutdown_quiet()?;
-            "session server: shut down; sessions resume on the next open, on the new build".into()
-        }
-    })
+    let plan = plan_server(info.as_ref(), &live, consent, &|s| s.activity());
+    if !dry && matches!(plan, ServerPlan::Shutdown { .. }) {
+        session::shutdown_quiet()?;
+    }
+    Ok(server_result(plan, dry))
 }
 
-pub fn run(dry: bool, force: bool) -> Result<()> {
+pub fn run(dry: bool, force: bool, stop_background: bool) -> Result<()> {
     println!("installed tf: {NOW}{}", if dry { " (dry run, nothing changed)" } else { "" });
     let mut failed = false;
     match restart_dispatcher(&Real, dry, Duration::from_secs(10)) {
@@ -239,10 +379,14 @@ pub fn run(dry: bool, force: bool) -> Result<()> {
         }
     }
     let mut skipped = false;
-    match restart_server(dry, force) {
-        Ok(l) => {
-            skipped = is_skipped(&l);
-            print_line(&l, skipped);
+    let consent = Consent { force, all_background: stop_background, ..Default::default() };
+    match restart_server(dry, &consent) {
+        Ok(r) => {
+            skipped = !r.skipped.is_empty();
+            print_line(&r.line, skipped);
+            if !dry && !r.stopped.is_empty() {
+                println!("{}", stopped_text(&r.stopped));
+            }
         }
         Err(e) => {
             failed = true;
@@ -283,17 +427,21 @@ mod tests {
     }
     use std::cell::{Cell, RefCell};
 
+    fn act(busy: &[&str], background: &[&str]) -> Active {
+        let v = |x: &[&str]| x.iter().map(|s| s.to_string()).collect();
+        Active { busy: v(busy), background: v(background) }
+    }
+
     #[test]
-    fn skipped_lines_are_detected() {
-        let l = "session server: skipped, busy mid-turn: p/s1, p/s2 (wait for the turn to end, or use --force)";
-        assert!(is_skipped(l));
-        assert_eq!(skipped_busy(l), vec!["p/s1", "p/s2"]);
-        assert!(!is_skipped("session server: shut down; sessions resume"));
-        assert!(skipped_busy("dispatcher: restarted").is_empty());
-        let b = banner_text(&["sessions"], &["p/s1".to_string()], None).unwrap();
-        assert!(b.contains("skipped") && b.contains("p/s1") && b.contains("force"), "{b}");
-        assert!(banner_text(&["dispatcher"], &["p/s1".to_string()], None).unwrap().contains("restart"));
-        assert!(banner_text(&[], &[], None).is_none());
+    fn banner_says_why_sessions_were_skipped() {
+        let b = |a: &Active| banner_text(&["sessions"], a, None).unwrap();
+        let t = b(&act(&["p/a"], &[]));
+        assert!(t.contains("busy: p/a") && !t.contains("background") && t.contains("force"), "{t}");
+        let t = b(&act(&[], &["p/b"]));
+        assert!(t.contains("background command: p/b") && !t.contains("busy") && !t.contains("force"), "{t}");
+        let t = b(&act(&["p/a"], &["p/b"]));
+        assert!(t.contains("busy: p/a; background command: p/b") && t.contains("force"), "{t}");
+        assert!(banner_text(&["dispatcher"], &act(&["p/a"], &[]), None).unwrap().contains("is old"));
     }
 
     struct Fake {
@@ -368,10 +516,10 @@ mod tests {
 
     #[test]
     fn tui_old_banner_has_no_restart_click() {
-        let t = banner_text(&[], &[], Some("0.3.0")).unwrap();
+        let t = banner_text(&[], &Active::default(), Some("0.3.0")).unwrap();
         assert!(t.contains("this TUI is old") && t.contains("press q") && t.contains("0.3.0") && !t.contains("click"));
         // parts to restart take the banner first
-        assert!(banner_text(&["dispatcher"], &[], Some("0.3.0")).unwrap().contains("click here to restart"));
+        assert!(banner_text(&["dispatcher"], &Active::default(), Some("0.3.0")).unwrap().contains("click here to restart"));
     }
 
     #[test]
@@ -384,36 +532,90 @@ mod tests {
 
     #[test]
     fn banner_lists_exactly_the_old_parts() {
-        assert_eq!(banner_text(&old_parts(false, false), &[], None), None);
-        let t = banner_text(&old_parts(true, false), &[], None).unwrap();
+        let none = Active::default();
+        assert_eq!(banner_text(&old_parts(false, false), &none, None), None);
+        let t = banner_text(&old_parts(true, false), &none, None).unwrap();
         assert!(t.contains("dispatcher is old") && !t.contains("sessions"));
-        let t = banner_text(&old_parts(false, true), &[], None).unwrap();
+        let t = banner_text(&old_parts(false, true), &none, None).unwrap();
         assert!(t.contains("sessions is old") && !t.contains("dispatcher"));
-        let t = banner_text(&old_parts(true, true), &[], None).unwrap();
+        let t = banner_text(&old_parts(true, true), &none, None).unwrap();
         assert!(t.contains("dispatcher, sessions are old") && !t.contains("TUI"));
     }
 
-    #[test]
-    fn busy_main_session_skipped_without_force() {
-        let sessions = [sess(1)];
-        let old = info("old");
-        let busy = |_: &LiveSession| true;
-        let idle = |_: &LiveSession| false;
-        assert_eq!(plan_server(Some(&old), &sessions, false, &busy), ServerPlan::SkipBusy(vec!["p/main".into()]));
-        assert_eq!(plan_server(Some(&old), &sessions, true, &busy), ServerPlan::Shutdown);
-        assert_eq!(plan_server(Some(&old), &sessions, false, &idle), ServerPlan::Shutdown);
-        assert_eq!(plan_server(Some(&info(NOW)), &sessions, false, &busy), ServerPlan::UpToDate);
-        assert_eq!(plan_server(None, &[], false, &busy), ServerPlan::NotRunning);
+    /// Sessions p/a, p/b, ... in the given states.
+    fn plan(states: &[Activity], consent: &Consent) -> ServerPlan {
+        let live: Vec<LiveSession> = states.iter().zip(["a", "b", "c"]).map(|(_, n)| LiveSession { name: n.into(), ..sess(1) }).collect();
+        plan_server(Some(&info("old")), &live, consent, &|s| states[live.iter().position(|x| x.name == s.name).unwrap()])
+    }
+    use Activity::{Background, Busy, Free};
+    fn shutdown(stops: &[&str]) -> ServerPlan {
+        ServerPlan::Shutdown { stops: act(&[], stops).background }
     }
 
     #[test]
-    fn busy_decision_prefers_claude_status_over_pty_output() {
-        // recent PTY output but claude says idle: not busy (the redraw case)
-        assert!(!session::decide_busy(Some("idle"), 10_000, 10_100));
-        // claude says working: busy even with no recent output
-        assert!(session::decide_busy(Some("busy"), 0, 100_000));
+    fn plan_without_consent_skips_busy_and_background() {
+        let none = Consent::default();
+        assert_eq!(plan(&[Free], &none), shutdown(&[]));
+        assert_eq!(plan(&[Busy, Background, Free], &none), ServerPlan::Skip(act(&["p/a"], &["p/b"])));
+        assert_eq!(plan(&[Background], &none), ServerPlan::Skip(act(&[], &["p/a"])));
+        assert_eq!(plan_server(Some(&info(NOW)), &[sess(1)], &none, &|_| Busy), ServerPlan::UpToDate);
+        assert_eq!(plan_server(None, &[], &none, &|_| Busy), ServerPlan::NotRunning);
+    }
+
+    #[test]
+    fn force_and_stop_background_consent() {
+        let force = Consent { force: true, ..Default::default() };
+        assert_eq!(plan(&[Busy, Background], &force), shutdown(&["p/b"]));
+        let bg = Consent { all_background: true, ..Default::default() };
+        assert_eq!(plan(&[Background, Free], &bg), shutdown(&["p/a"]));
+        assert_eq!(plan(&[Busy, Background], &bg), ServerPlan::Skip(act(&["p/a"], &[])));
+    }
+
+    #[test]
+    fn a_session_that_changed_after_the_question_is_not_cut() {
+        let asked = |a: Active| Consent { accepted: a, ..Default::default() };
+        // accepted as background, busy now
+        assert_eq!(plan(&[Busy], &asked(act(&[], &["p/a"]))), ServerPlan::Skip(act(&["p/a"], &[])));
+        // free at the question, background or busy now
+        assert_eq!(plan(&[Background, Background], &asked(act(&[], &["p/a"]))), ServerPlan::Skip(act(&[], &["p/b"])));
+        assert_eq!(plan(&[Free, Busy], &asked(act(&[], &["p/a"]))), ServerPlan::Skip(act(&["p/b"], &[])));
+        // accepted as busy, only the background command is left
+        assert_eq!(plan(&[Background], &asked(act(&["p/a"], &[]))), shutdown(&["p/a"]));
+        assert_eq!(plan(&[Busy, Background], &asked(act(&["p/a"], &["p/b"]))), shutdown(&["p/b"]));
+    }
+
+    #[test]
+    fn cli_texts() {
+        let skip = |a| server_result(ServerPlan::Skip(a), false).line;
+        let t = skip(act(&["p/a"], &[]));
+        assert!(t.contains("busy mid-turn: p/a") && t.contains("--force") && !t.contains("background"), "{t}");
+        let t = skip(act(&[], &["p/b"]));
+        assert!(t.contains("background command running in: p/b") && t.contains("--stop-background"), "{t}");
+        assert!(!t.contains("busy") && !t.contains("mid-turn") && !t.contains("--force"), "{t}");
+        let t = skip(act(&["p/a"], &["p/b"]));
+        assert!(t.contains("busy mid-turn: p/a;") && t.contains("running in: p/b") && t.contains("--force"), "{t}");
+        assert!(!t.contains("--stop-background"), "{t}");
+
+        let r = server_result(shutdown(&["p/b"]), true);
+        assert!(r.line.contains("would stop the background commands of: p/b") && r.skipped.is_empty(), "{}", r.line);
+        assert!(!server_result(shutdown(&[]), true).line.contains("background"));
+        let r = server_result(shutdown(&["p/b"]), false);
+        assert_eq!(r.stopped, vec!["p/b"]);
+        assert!(stopped_text(&r.stopped).contains("p/b"));
+    }
+
+    #[test]
+    fn activity_prefers_claude_status_over_pty_output() {
+        use session::activity_of;
+        // recent PTY output but claude says idle: free (the redraw case)
+        assert_eq!(activity_of(Some("idle"), 10_000, 10_100), Free);
+        assert_eq!(activity_of(Some("shell"), 10_000, 10_100), Background);
+        // working, waiting for an answer, anything unknown: busy even with no recent output
+        for s in ["busy", "waiting", "something-new"] {
+            assert_eq!(activity_of(Some(s), 0, 100_000), Busy, "{s}");
+        }
         // no status file: fall back to PTY output within BUSY_MS
-        assert!(session::decide_busy(None, 10_000, 11_000));
-        assert!(!session::decide_busy(None, 1_000, 11_000));
+        assert_eq!(activity_of(None, 10_000, 11_000), Busy);
+        assert_eq!(activity_of(None, 1_000, 11_000), Free);
     }
 }

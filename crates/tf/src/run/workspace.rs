@@ -317,7 +317,7 @@ pub fn copy_check(p: &Project) -> Result<String> {
 /// `copy`: a folder per task outside the project, with a git worktree of every repo in `repos`
 /// (default `.` when the project folder is itself a git repo) on branch `tf/T-N`.
 pub(super) fn plan_workspace(t: &Tracker, id: &str) -> Result<Workspace> {
-    let ws = t.project.card.front.get("workspace").unwrap_or_else(|| "in_place".into());
+    let ws = t.project.card.front.get("workspace").unwrap_or_else(|| tf_core::settings::DEFAULT_WORKSPACE.into());
     let p = t.project.path.clone().context("PROJECT.md has no path")?;
     if !p.is_dir() {
         bail!("project path does not exist: {}", p.display());
@@ -342,7 +342,7 @@ pub(super) fn plan_workspace(t: &Tracker, id: &str) -> Result<Workspace> {
     if ws != "copy" {
         bail!("workspace: {ws} is not supported (use in_place or copy)");
     }
-    let method = t.project.card.front.get("copy_method").unwrap_or_else(|| "worktree".into());
+    let method = t.project.card.front.get("copy_method").unwrap_or_else(|| tf_core::settings::DEFAULT_COPY_METHOD.into());
     if method != "worktree" {
         bail!("copy_method: {method} is not supported yet (only worktree)");
     }
@@ -476,6 +476,24 @@ pub(super) fn copies_in(dir: &Path, depth: usize, found: &mut Vec<PathBuf>, dirs
         dirs.push(s.clone());
         copies_in(&s, depth + 1, found, dirs);
     }
+}
+
+/// The tasks of a project that have their own copy made from a repo `from` accepts (by the git dir
+/// the copy points to, which works when that repo is gone): (task, copy).
+pub fn copies_made_from(project_dir: &Path, from: &dyn Fn(&Path) -> bool) -> Vec<(String, PathBuf)> {
+    let mut out = vec![];
+    for e in fs::read_dir(project_dir.join("workspaces")).into_iter().flatten().flatten() {
+        let id = e.file_name().to_string_lossy().into_owned();
+        let (mut found, mut dirs) = (vec![], vec![]);
+        copies_in(&e.path(), 0, &mut found, &mut dirs);
+        let hit = found.into_iter().find(|copy| {
+            let text = fs::read_to_string(copy.join(".git")).unwrap_or_default();
+            text.trim().strip_prefix("gitdir:").is_some_and(|g| from(&copy.join(g.trim())))
+        });
+        out.extend(hit.map(|copy| (id, copy)));
+    }
+    out.sort_by_key(|(id, _)| tf_core::store::id_key(id));
+    out
 }
 
 /// The checkout the worktree `copy` was made from (to run `git worktree remove` in): the parent of

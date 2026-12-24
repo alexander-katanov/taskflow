@@ -1,9 +1,14 @@
 //! Status changes and card edits shared by the CLI and the TUI.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use tf_core::model::{self, SUB_STATUSES, TASK_STATUSES};
 use tf_core::store::{normalize_id, now_short};
 use tf_core::{Card, Tracker};
+
+mod folder;
+pub use folder::*;
+mod memory;
+pub use memory::*;
 
 /// A status change made by tf itself (dispatcher, lead run): checked against the one table in core.
 /// A move the table does not allow is a bug: it is not applied (and trips a debug assert).
@@ -417,15 +422,37 @@ pub fn reopen(t: &mut Tracker, id: &str, to: &str, who: &str, note: Option<&str>
 }
 
 /// "created by <who> (claude <short id>)" from the card's `created_by`; None on old cards.
-pub fn created_by_label(c: &Card) -> Option<String> {
+pub fn created_by_label(c: &Card, known: &[KnownSession]) -> Option<String> {
     let v = c.front.get("created_by").filter(|s| !s.trim().is_empty())?;
-    Some(label_of(&v))
+    Some(label_of(&real_author(&v, known)))
 }
 
 /// "by <who> (claude <short id>)[ via T-N]": the author line at the top of the card; None on old cards.
-pub fn author_line(c: &Card) -> Option<String> {
-    let l = created_by_label(c)?;
+pub fn author_line(c: &Card, known: &[KnownSession]) -> Option<String> {
+    let l = created_by_label(c, known)?;
     Some(l.replacen("created by", "by", 1))
+}
+
+/// The session with this claude id; of several (an adopted conversation) the one called `name`.
+pub fn session_by_id<'a>(known: &'a [KnownSession], id: &str, name: &str) -> Option<&'a KnownSession> {
+    let mut with_id = known.iter().filter(|k| k.id == id);
+    let first = with_id.next()?;
+    if first.name == name {
+        return Some(first);
+    }
+    Some(with_id.find(|k| k.name == name).unwrap_or(first))
+}
+
+/// `created_by` with `<project>/<name>` taken from the session that has its claude id (old cards
+/// may name the ticket's project, or the session was renamed since); unchanged for an unknown id.
+pub fn real_author(created_by: &str, known: &[KnownSession]) -> String {
+    let Some((who, rest)) = created_by.split_once(" · claude ") else { return created_by.to_string() };
+    let id = rest.split(" · ").next().unwrap_or("").trim();
+    let name = who.split_once('/').map(|x| x.1).unwrap_or(who).trim();
+    match session_by_id(known, id, name) {
+        Some(k) => format!("{}/{} · claude {rest}", k.project, k.name),
+        None => created_by.to_string(),
+    }
 }
 
 /// A session tf knows: main or an extra of some project, with its claude conversation id.
@@ -460,7 +487,7 @@ pub fn resolve_author(created_by: &str, known: &[KnownSession]) -> Author {
         None => (head.trim(), None),
     };
     let (project, name) = who.split_once('/').unwrap_or(("", who));
-    if let Some(k) = id.and_then(|id| known.iter().find(|k| k.id == id)) {
+    if let Some(k) = id.and_then(|id| session_by_id(known, id, name)) {
         return Author::Session { project: k.project.clone(), name: k.name.clone() };
     }
     if let Some(k) = known.iter().find(|k| k.project == project && k.name == name) {
@@ -493,16 +520,41 @@ pub fn remove_blocker(t: &Tracker) -> Option<String> {
     (!busy.is_empty()).then(|| format!("project {} has work in progress ({}): pause or finish it first", t.project.name, busy.join(", ")))
 }
 
-/// Removes a project from tf: refuses while work is in progress, stops its sessions and terminals,
-/// then moves `projects/<name>` to `removed/<name>-<time>` (nothing is deleted, the project's own
-/// repo folder is never touched). Returns where the data went.
+/// Removes a project from tf: refuses while work is in progress, moves `projects/<name>` to
+/// `removed/<name>-<time>` (nothing is deleted, the project's own repo folder is never touched),
+/// then stops its sessions and terminals. Returns where the data went.
 pub fn remove_project(name: &str) -> Result<std::path::PathBuf> {
+    let p = tf_core::find_any_project(name)?;
+    if let Some(why) = remove_blocker(&Tracker::load(p.clone())?) {
+        bail!("{why}");
+    }
+    // move first: a failed move stops nothing (and can still be reported), and once moved nobody
+    // finds the project, so nothing starts in it or writes to it while its processes stop
+    let dest = move_project(&p, &tf_core::store::home().join("removed"))
+        .with_context(|| format!("project {name} was not removed: its data could not be moved to removed/"))?;
+    crate::session::stop_project(&p.name);
+    Ok(dest)
+}
+
+/// Archives a project: same refusal as remove, marks PROJECT.md, then stops its sessions and
+/// terminals (their saved records stay). Nothing is moved.
+pub fn archive_project(name: &str) -> Result<()> {
     let p = tf_core::find_project(Some(name))?;
     if let Some(why) = remove_blocker(&Tracker::load(p.clone())?) {
         bail!("{why}");
     }
+    // mark first: run from a terminal of this project, stopping it takes the caller down too
+    tf_core::store::archive_project(&p, &tf_core::archive::today().format("%Y-%m-%d").to_string())?;
     crate::session::stop_project(&p.name);
-    move_project(&p, &tf_core::store::home().join("removed"))
+    Ok(())
+}
+
+pub fn restore_project(name: &str) -> Result<()> {
+    let p = tf_core::find_any_project(name)?;
+    if p.archived().is_none() {
+        bail!("project {name} is not archived");
+    }
+    tf_core::store::restore_project(&p)
 }
 
 /// Moves the project's tf folder into `root` as `<name>-<time>`; returns the new place.
@@ -572,6 +624,18 @@ mod author_tests {
     }
     fn sess(p: &str, n: &str) -> Author {
         Author::Session { project: p.into(), name: n.into() }
+    }
+
+    #[test]
+    fn wrong_project_is_corrected_by_id() {
+        let known = [k("shop", "ideas", "i1"), k("p", "old", "i2"), k("p", "new", "i2")];
+        assert_eq!(real_author("infra/ideas · claude i1 · via T-1", &known), "shop/ideas · claude i1 · via T-1");
+        assert_eq!(resolve_author("infra/ideas · claude i1", &known), sess("shop", "ideas"));
+        // an id two sessions had: the one with the stored name, for the label and the click alike
+        assert_eq!(real_author("q/new · claude i2", &known), "p/new · claude i2");
+        assert_eq!(resolve_author("q/new · claude i2", &known), sess("p", "new"));
+        assert_eq!(real_author("infra/ideas · claude zz", &known), "infra/ideas · claude zz");
+        assert_eq!(real_author("p/shell (ttys001)", &known), "p/shell (ttys001)");
     }
 
     #[test]
@@ -1143,10 +1207,10 @@ mod edit_tests {
         let c = t.get(&id).unwrap();
         assert_eq!(c.front.get("created_by").as_deref(), Some("x/portability · claude 3f2a9c1de5"));
         assert!(c.section("History").unwrap().contains("main(portability): created"));
-        assert_eq!(created_by_label(c).unwrap(), "created by x/portability (claude 3f2a9c1d)");
+        assert_eq!(created_by_label(c, &[]).unwrap(), "created by x/portability (claude 3f2a9c1d)");
         let id = t.create(tf_core::store::NewTask { title: "n".into(), author: "main".into(), ..Default::default() }).unwrap();
         assert!(t.get(&id).unwrap().front.get("created_by").is_none());
-        assert!(created_by_label(t.get(&id).unwrap()).is_none());
+        assert!(created_by_label(t.get(&id).unwrap(), &[]).is_none());
     }
 
     #[test]

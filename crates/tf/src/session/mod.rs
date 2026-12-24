@@ -44,10 +44,14 @@ pub const BUSY_MS: u64 = 3000;
 const IDLE_EXIT: Duration = Duration::from_secs(120);
 
 mod client;
+mod known;
+mod restart_cli;
 mod server;
 mod spawn;
 mod state;
 pub use client::*;
+pub use known::*;
+pub use restart_cli::{restart, restart_all};
 pub use server::*;
 pub use spawn::*;
 pub use state::*;
@@ -71,6 +75,9 @@ pub fn recv(r: &mut impl Read) -> std::io::Result<(u8, Vec<u8>)> {
     r.read_exact(&mut p)?;
     Ok((h[0], p))
 }
+
+#[cfg(test)]
+mod folder_tests;
 
 #[cfg(test)]
 mod tests {
@@ -255,6 +262,7 @@ mod tests {
     #[test]
     fn recent_conversations_of_a_folder() {
         let b = vec![fake_base()];
+        let recent_in = |b: &[PathBuf], f: &Path| recent_in(b, &[f.to_path_buf()]);
         let r = recent_in(&b, Path::new("/tmp/proj"));
         let mut ids: Vec<&str> = r.iter().map(|c| c.id.as_str()).collect();
         ids.sort();
@@ -397,6 +405,7 @@ mod tests {
 
     #[test]
     fn terminal_runs_shell_in_folder_and_self_exit_deletes_record() {
+        let _env = crate::test_env::home_lock();
         let d = tdir();
         let reg = d.join("terminals.json");
         create_term_in(&reg, Some("t"), None, &d).unwrap();
@@ -453,8 +462,9 @@ mod tests {
         let sock = dir.join("s.sock");
         let l = UnixListener::bind(&sock).unwrap();
         std::thread::spawn(move || {
-            for c in l.incoming().flatten() {
-                drop(c);
+            for mut c in l.incoming().flatten() {
+                // read the message first: closing before it arrives breaks the client's send
+                let _ = recv(&mut c);
             }
         });
         let mut c = UnixStream::connect(&sock).unwrap();

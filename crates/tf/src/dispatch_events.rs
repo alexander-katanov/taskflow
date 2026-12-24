@@ -97,6 +97,12 @@ pub fn parse_lines(text: &str) -> Vec<Event> {
     text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()).filter_map(|v| Event::from_json(&v)).collect()
 }
 
+/// Changes when the events file does (it is appended to, or replaced by `trim`); None = no file.
+pub fn stamp() -> Option<(u64, u64, std::time::SystemTime)> {
+    let m = fs::metadata(events_file()).ok()?;
+    Some((std::os::unix::fs::MetadataExt::ino(&m), m.len(), m.modified().ok()?))
+}
+
 /// The last `n` events, oldest first.
 pub fn tail(n: usize) -> Vec<Event> {
     let all = parse_lines(&fs::read_to_string(events_file()).unwrap_or_default());

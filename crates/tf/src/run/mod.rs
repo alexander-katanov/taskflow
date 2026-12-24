@@ -8,6 +8,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use tf_core::model;
+use tf_core::models::{self, Models, Reviewer};
 use tf_core::store::{self, normalize_id, now_short};
 use tf_core::{Project, Tracker};
 
@@ -17,6 +18,7 @@ mod git;
 mod lead;
 mod pause;
 mod subtasks;
+mod tasks;
 mod workspace;
 pub use delivery::*;
 pub use format::*;
@@ -69,7 +71,8 @@ pub struct RunOpts {
 
 /// `workspace: in_place` (the default): every lead edits the project folder itself.
 pub fn in_place(p: &Project) -> bool {
-    p.card.front.get("workspace").unwrap_or_else(|| "in_place".into()) == "in_place"
+    let default = tf_core::settings::DEFAULT_WORKSPACE;
+    p.card.front.get("workspace").unwrap_or_else(|| default.into()) == default
 }
 
 /// How many leads of the project the dispatcher runs at once: `max_leads` (default 1), but only 1
@@ -78,7 +81,7 @@ pub fn lead_limit(p: &Project) -> usize {
     if in_place(p) {
         return 1;
     }
-    p.card.front.get("max_leads").and_then(|v| v.trim().parse().ok()).unwrap_or(1).max(1)
+    p.card.front.get("max_leads").and_then(|v| v.trim().parse().ok()).unwrap_or(tf_core::settings::DEFAULT_MAX_LEADS).max(1)
 }
 
 fn list_runs(t: &Tracker, id: &str) -> Vec<PathBuf> {
@@ -319,7 +322,7 @@ pub fn run_with(mut t: Tracker, id: &str, opts: RunOpts, claude: &dyn crate::ada
     }
 
     // Record the run in History and report how it ended.
-    let (t, after) = record_end(&t, &id, &opts, n, st, &fmt)?;
+    let (t, after) = record_end(&t, &id, &opts, n, st, &fmt, &err_path)?;
     // the lead rated the risk and the matrix picks another model / effort: continue the same session with it
     if !opts.deliver && after == "in_progress" && t.get(&id)?.front.get("model_switch").as_deref() == Some("yes") {
         println!("{id}: continuing with the model chosen for the risk");
@@ -396,6 +399,41 @@ echo 'not json'
         assert!(!pid_path(&t, "T-1").exists(), "pid file removed after the run");
         assert_eq!(crate::phase::read(&t, "T-1").unwrap().phase, crate::phase::FINISHED);
 
+        // models.json: the last run's lead version replaces the old one, earlier subtasks stay, and a
+        // subtask redone without a version loses its old one; lead_using keeps alias/effort
+        let (t, pr) = setup("todo");
+        let dir = runs_dir(&t, "T-1");
+        fs::create_dir_all(&dir).unwrap();
+        let old = |id: &str| (id.to_string(), "claude-haiku-4-5".to_string());
+        let before = Models { lead: Some("claude-opus-4-1".into()), workers: [old("T-1.1"), old("T-1.2")].into(), reviewer: None };
+        before.save(&dir).unwrap();
+        let fake = FakeClaude::new(
+            r#"echo '{"type":"system","subtype":"init","model":"claude-sonnet-5-6"}'
+echo '{"type":"assistant","message":{"model":"claude-sonnet-5-6","content":[{"type":"tool_use","id":"w","name":"Agent","input":{"subagent_type":"tf-worker","prompt":"T-1.2"}}]}}'
+"#,
+        );
+        run_with(t, "T-1", quiet(), &fake).unwrap();
+        let ran = Models::load(&dir);
+        assert_eq!(ran.lead.as_deref(), Some("claude-sonnet-5-6"));
+        assert_eq!(ran.workers, [old("T-1.1")].into(), "T-1.2 runs again, its version is not known");
+        let t = Tracker::load(pr).unwrap();
+        let using = t.get("T-1").unwrap().front.get("lead_using").unwrap();
+        assert_eq!(using, crate::auto::pick(&t.project.card.front, &t.get("T-1").unwrap().front, None).key());
+        assert!(!using.contains("claude"), "{using}");
+        // a run that never reports its model shows none
+        let (t, _pr) = setup("todo");
+        let dir = runs_dir(&t, "T-1");
+        before.save(&dir).unwrap();
+        run_with(t, "T-1", quiet(), &FakeClaude::new("true")).unwrap();
+        assert_eq!(Models::load(&dir), Models { lead: None, ..before.clone() });
+
+        // a run that fails before claude starts has already dropped the old lead version
+        let (t, _pr) = setup("in_progress");
+        let dir = runs_dir(&t, "T-1");
+        before.save(&dir).unwrap();
+        run_with(t, "T-1", quiet(), &FakeClaude::failing()).unwrap_err();
+        assert_eq!(Models::load(&dir), Models { lead: None, ..before });
+
         // nonzero exit: the phase says failed, History carries the exit status
         let (t, pr) = setup("in_progress");
         let fake = FakeClaude::new("echo '{\"type\":\"system\",\"subtype\":\"init\"}'\nexit 3\n");
@@ -424,6 +462,49 @@ echo 'not json'
         assert!(run_with(t, "T-1", quiet(), &fake).is_err());
         assert!(fake.spawned.borrow().is_empty());
     }
+    #[test]
+    fn background_wait_limit_env_and_stop_reason_in_history() {
+        const VAR: &str = "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS";
+        let _home = crate::test_env::home_lock();
+        let before = std::env::var_os(VAR);
+
+        std::env::remove_var(VAR);
+        // interactive sessions only scrub the environment (session/spawn.rs): the limit is not theirs
+        let mut interactive = Command::new("claude");
+        scrub_claude_env(&mut interactive);
+        assert!(!interactive.get_envs().any(|(k, _)| k == VAR));
+
+        let (t, _pr) = setup("in_progress");
+        let fake = FakeClaude::new(OK);
+        run_with(t, "T-1", quiet(), &fake).unwrap();
+        assert_eq!(fake.spawned.borrow()[0].env(VAR), Some("7200000"));
+
+        // the user's own value is inherited, not overwritten; the lead ends in Impediment
+        std::env::set_var(VAR, "0");
+        let (t, pr) = setup("in_progress");
+        let script = r#"echo 'Background tasks still running 10m after the last turn (subagent "a", subagent "b"); stopping them. Set CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 to wait indefinitely.' >&2
+card="$TASKFLOW_HOME/projects/p/tasks/T-1.md"
+sed 's/^status: in_progress/status: impediment/' "$card" > "$card.new" && mv "$card.new" "$card"
+"#;
+        let fake = FakeClaude::new(script);
+        run_with(t, "T-1", quiet(), &fake).unwrap();
+        assert!(!fake.spawned.borrow()[0].env.contains_key(VAR));
+        match before {
+            Some(v) => std::env::set_var(VAR, v),
+            None => std::env::remove_var(VAR),
+        }
+        let t = Tracker::load(pr).unwrap();
+        let c = t.get("T-1").unwrap();
+        assert_eq!(c.status(), "impediment");
+        let hist = c.section("History").unwrap_or_default();
+        assert!(
+            hist.contains(
+                r#"tf: claude stopped background tasks still running 10m after the lead's last turn: subagent "a", subagent "b""#
+            ),
+            "{hist}"
+        );
+    }
+
     #[test]
     fn handoff_to_chrome_runs_a_new_session_on_a_chrome_account_and_waits_when_limited() {
         let _home = crate::test_env::home_lock();
@@ -459,5 +540,7 @@ echo 'not json'
         let c = t.get("T-1").unwrap();
         assert!(!crate::handoff::pending(c));
         assert!(c.section("History").unwrap().contains("moved to account chr for Chrome: read the dashboard"));
+        // TASKFLOW_HOME outlives the test: tests without the lock must not find two accounts there
+        fs::remove_file(home.join("config.yml")).unwrap();
     }
 }

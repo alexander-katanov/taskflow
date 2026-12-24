@@ -54,9 +54,7 @@ impl App {
     pub(super) fn draw(&mut self, f: &mut Frame) {
         let [mut main, foot] = Layout::vertical([Constraint::Min(3), Constraint::Length(1)]).areas(f.area());
         self.banner_area = Rect::default();
-        if let Some(t) =
-            crate::restart::banner_text(&self.outdated, &self.skipped_busy, self.tui_old.as_deref()).filter(|_| main.height > 4)
-        {
+        if let Some(t) = crate::restart::banner_text(&self.outdated, &self.skipped, self.tui_old.as_deref()).filter(|_| main.height > 4) {
             let [b, rest] = Layout::vertical([Constraint::Length(1), Constraint::Min(3)]).areas(main);
             f.render_widget(
                 Paragraph::new(Line::styled(format!(" {t}"), Style::new().fg(Color::Black).bg(Color::Yellow)))
@@ -81,7 +79,7 @@ impl App {
         self.main_area = main;
         let left_w = self.sizes.left_width(main.width);
         let [left, right] = Layout::horizontal([Constraint::Length(left_w), Constraint::Min(10)]).areas(main);
-        let sp_h = self.sizes.spaces_height(left.height, self.spaces.len());
+        let sp_h = self.sizes.spaces_height(left.height, self.space_rows().len());
         let [sp, tasks] = Layout::vertical([Constraint::Length(sp_h), Constraint::Min(3)]).areas(left);
 
         self.spaces_area = sp;
@@ -104,11 +102,13 @@ impl App {
                 OverlayKind::UpdateInfo => self.draw_update_info(f, f.area()),
                 OverlayKind::Input => self.draw_input(f, main),
                 OverlayKind::Settings => self.draw_settings(f, main),
+                OverlayKind::General => self.draw_general(f, main),
                 OverlayKind::Tools => self.draw_tools(f, main),
                 OverlayKind::Form => self.draw_form(f, main),
                 OverlayKind::DispPick => self.draw_disp_pick(f, main),
                 // drawn inside the dispatcher pane
                 OverlayKind::DispSearch => {}
+                OverlayKind::Folder => self.draw_folder(f, main),
                 OverlayKind::Picker => {
                     if let Some(p) = self.picker_mut() {
                         p.draw(f, main);
@@ -152,46 +152,12 @@ impl App {
         f.render_widget(Paragraph::new(lines).block(block).scroll((top, 0)), area);
     }
 
-    pub(super) fn draw_spaces(&mut self, f: &mut Frame, area: Rect) {
-        let d = if self.daemon_on {
-            Span::styled(" dispatcher on ", Style::new().fg(Color::Green))
-        } else {
-            Span::styled(" dispatcher off ", Style::new().fg(Color::Red))
-        };
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .title(Line::from(vec![Span::raw(" spaces "), Span::styled(ADD_BTN, Style::new().fg(Color::Green).bold()), Span::raw(" ")]))
-            .title_top(Line::from(d).right_aligned());
-        let w = area.width.saturating_sub(2) as usize;
-        let lines: Vec<Line> = if self.spaces.is_empty() {
-            vec![Line::from("no projects: press i or click [+]").dim()]
-        } else {
-            self.spaces
-                .iter()
-                .enumerate()
-                .map(|(i, s)| space_line(s, i == self.cur, self.live.iter().any(|l| l.project == s.project.name), w))
-                .collect()
-        };
-        let h = area.height.saturating_sub(2) as usize;
-        let off = spaces_window(self.cur, self.spaces_off, lines.len(), h);
-        self.spaces_off = off;
-        let (above, below) = (off, lines.len().saturating_sub(off + h));
-        let mut block = block;
-        if above > 0 {
-            block = block.title_bottom(Line::styled(format!(" ↑ {above} more "), Style::new().fg(Color::DarkGray)));
-        }
-        if below > 0 {
-            block = block.title_bottom(Line::styled(format!(" ↓ {below} more "), Style::new().fg(Color::DarkGray)).right_aligned());
-        }
-        let lines: Vec<Line> = lines.into_iter().skip(off).take(h).collect();
-        f.render_widget(Paragraph::new(lines).block(block), area);
-    }
-
     pub(super) fn draw_tasks(&mut self, f: &mut Frame, area: Rect) {
         let title = self
             .tracker
             .as_ref()
             .map(|t| match self.io.usage.as_ref().filter(|u| u.0 == t.project.name && !u.1.is_empty()) {
+                _ if is_archived(&t.project) => format!(" {} · archived (read only) ", t.project.name),
                 None => format!(" {} ", t.project.name),
                 Some((_, l)) => format!(" {} · ≈ {l} ", t.project.name),
             })
@@ -235,13 +201,15 @@ impl App {
     }
 
     pub(super) fn is_seen(&self, t: &Tracker, c: &Card) -> bool {
-        attention_key(&t.project, c).is_none_or(|k| self.seen.contains(&k))
+        is_archived(&t.project) || attention_key(&t.project, c).is_none_or(|k| self.seen.contains(&k))
     }
 
     pub(super) fn draw_card(&mut self, f: &mut Frame, area: Rect) {
         let block = Block::bordered().border_type(BorderType::Rounded);
         let (Some(t), Some(c)) = (&self.tracker, self.card()) else {
-            let hint = if self.spaces.is_empty() {
+            let hint = if self.cur_archived().is_some() {
+                "No tasks."
+            } else if self.spaces.is_empty() {
                 "No projects yet. Press i to create one: a name and the folder it lives in."
             } else {
                 "No tasks yet. Press n to create one."
@@ -340,11 +308,16 @@ impl App {
             return;
         }
         if let Some((m, err, at)) = &self.msg {
-            if at.elapsed() < Duration::from_secs(6) {
+            if at.elapsed() < FLASH {
                 let st = if *err { Style::new().fg(Color::Red) } else { Style::new().fg(Color::Green) };
                 f.render_widget(Paragraph::new(Line::styled(format!(" {m}"), st)), area);
                 return;
             }
+        }
+        if let Some(name) = self.cur_archived() {
+            let text = format!(" {name} is archived (read only): tf project restore {name} · ? keys · q quit");
+            f.render_widget(Paragraph::new(text).dim(), area);
+            return;
         }
         let st = if self.sel_sess.is_some() { String::new() } else { self.card().map(|c| c.status()).unwrap_or_default() };
         let state = keymap::BarState {
@@ -429,18 +402,26 @@ impl App {
         let inner_w = w.saturating_sub(2).max(1) as usize;
         let (rows, (crow, ccol)) = inp.layout(inner_w);
         let cap = area.height.saturating_sub(2);
-        let h = if confirm { 3 } else { (rows.len() as u16 + 3).clamp(5.min(cap), cap) };
+        // a question too long for the title goes inside the box, whole: what `y` accepts must be seen
+        let title_w = (w as usize).saturating_sub(4);
+        let question = if confirm && inp.prompt.chars().count() > title_w {
+            super::card::wrap_words(&inp.prompt, inner_w.saturating_sub(2).max(1))
+        } else {
+            vec![]
+        };
+        let h = if confirm { (question.len() as u16 + 3).min(cap) } else { (rows.len() as u16 + 3).clamp(5.min(cap), cap) };
         let r = popup_rect(area, w, h, area.y + area.height / 3);
         f.render_widget(Clear, r);
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::new().fg(Color::Yellow))
-            .title(format!(" {} ", one_line(&inp.prompt, (w as usize).saturating_sub(4))));
+        let title = if question.is_empty() { one_line(&inp.prompt, title_w) } else { "confirm".into() };
+        let block =
+            Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(Color::Yellow)).title(format!(" {title} "));
         if confirm {
             // a question waiting for a key: loud, so it is not mistaken for a hung screen
             let loud = Style::new().fg(Color::Black).bg(Color::Yellow).bold();
             let block = block.border_style(loud).title_style(loud).style(loud);
-            f.render_widget(Paragraph::new("y / enter: yes    any other key: no").style(loud).block(block), r);
+            let mut lines: Vec<Line> = question.iter().map(|l| Line::from(format!(" {l}"))).collect();
+            lines.push(Line::from("y / enter: yes    any other key: no"));
+            f.render_widget(Paragraph::new(lines).style(loud).block(block), r);
             return;
         }
         let hint = Line::from(if KBD_ENHANCED.load(std::sync::atomic::Ordering::Relaxed) {

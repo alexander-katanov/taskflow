@@ -38,7 +38,8 @@ tf -V
 ```
 
 After installing a newer `tf` over an older one, run `tf restart` so the background dispatcher and
-session server pick it up.
+session server pick it up. It skips the session server while a session is busy (`--force` restarts
+anyway) or runs a background command, which the restart would stop (`--stop-background`).
 
 To build from source: `cargo install --path crates/tf --locked`.
 
@@ -67,7 +68,11 @@ Keys in the TUI that matter most (press `?` in tf for all of them, by context):
 | `y`, `r` | accept the result / reject it with comments |
 | `z` | pause a running lead at a safe point |
 | `C`, `u` | close a task without doing it / reopen it |
-| `e`, `D` | project settings / dispatcher on and off |
+| `e`, `S` | settings of this project / general settings (all projects) |
+| `D` | dispatcher on and off |
+| `F` | mark / unmark the current project as a favorite (listed first) |
+| `g` then `f` / `p` / `a` | open / close the favorites / projects / archived group of projects (or click its header) |
+| `ctrl+a` | archive the current project: it becomes read only under ARCHIVED (bring it back with `tf project restore <name>`; list: `tf projects --archived`) |
 | `ctrl+]` | show or hide the main session (a Claude session where you file and discuss tasks) |
 | `q` | quit |
 
@@ -94,19 +99,54 @@ Every step is written to the card's History, so you can always see what happened
 
 ## Settings
 
-Per project, in `PROJECT.md` (or press `e` in the TUI):
+Project settings apply to one project (`PROJECT.md`; `e` in the TUI, or `tf project settings [<name>]`).
+General settings apply to all projects on this machine (`~/.taskflow/config.yml`; `S`, or `tf settings`).
+Change them with `key=value`, remove one with `--unset key`:
+
+```
+tf settings pr_watch=off
+tf project settings demo max_leads=3
+tf project settings demo --unset pr_watch    # back to the general default
+```
+
+`pr_watch`, `escalate`, `models_unavailable`, `escalate_max_rounds`, `<role>_tools_off` and `<role>_skills`
+(role: `lead`, `worker`, `reviewer`) are general defaults that a project can override.
+
+The main project settings:
 
 | Setting | Meaning |
 | --- | --- |
 | `lead_model`, `lead_effort` | model and reasoning effort of the lead |
 | `worker_model`, `worker_effort` | the same for workers |
 | `reviewer_model`, `reviewer_effort` | the same for the reviewer (default: the worker's) |
+| `favorite` | `on`: the project is listed first in the TUI, under FAVORITES |
 | `max_leads` | how many leads run at once |
 | `workspace` | `in_place`: work in the project folder (one lead at a time); `copy`: each task gets its own git worktree, so leads run in parallel |
 | `pr` | `on`: the lead opens a pull request when a task changed files in git; `off`: it leaves the branch |
 | `browser` | `off` or `chrome`: let the lead drive your Chrome (Claude in Chrome); can also be set per task |
 
 A task can override the models with `tf edit T-1 --model opus --effort high`.
+
+### Change a project's folder
+
+If the folder of a project was moved or renamed, or the wrong one was picked, point the project to
+another folder. Its name, tasks, history and settings stay, and none of your files are moved or
+changed:
+
+```
+tf project settings demo path=~/code/demo-new    # --yes: don't ask before stopping sessions
+```
+
+In the TUI: `e`, the `folder` row, `enter`, pick the folder, `y`.
+
+- Running sessions and terminals of the project stop (you are asked first). The next open runs in
+  the new folder with the same conversation; saved terminals follow to the same subfolder.
+- It is refused while a task is in progress, or while a task still has its own git worktree made
+  from the old folder (`tf cleanup T-N`).
+- Claude's own memory of the old folder is **copied** to the new one, for each Claude config folder
+  (the confirmation names from, to and the number of files). The old memory is not changed. If the
+  new folder already has a memory, nothing is copied and both places are named.
+- Claude may ask once to trust the new folder.
 
 ## Why is it slow? Timing trace and debug bundle
 

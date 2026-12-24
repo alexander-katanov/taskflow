@@ -18,9 +18,13 @@ mod prwatch;
 mod restart;
 mod run;
 mod session;
+mod settings_cli;
 mod stats;
 #[cfg(test)]
 mod test_env;
+#[cfg(test)]
+#[path = "../../core/src/test_home.rs"]
+mod test_home;
 mod tools;
 mod tui;
 mod update;
@@ -29,10 +33,10 @@ mod usage;
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use ops::{change_status, hist};
-use std::io::Read;
+use std::io::{Read, Write};
 use tf_core::model::{self, ATTENTION};
 use tf_core::store::{self, normalize_id, now_short, progress};
-use tf_core::{find_project, list_projects, Card, NewTask, Tracker};
+use tf_core::{find_project, list_all_projects, list_projects, Card, NewTask, Tracker};
 
 #[derive(Parser)]
 #[command(name = "tf", version = env!("TF_VERSION"), about = "Taskflow: task tracker for Claude leads and workers (no command: open the TUI)")]
@@ -49,6 +53,26 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum ProjectCmd {
+    /// Hide a project: its sessions stop, no leads start, its data stays where it is (undo: restore)
+    Archive {
+        name: String,
+        /// Don't ask
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Bring an archived project back
+    Restore { name: String },
+    /// Show or change one project's settings: tf project settings [name] [key=value…]
+    Settings {
+        /// Project name (optional), then key=value pairs
+        args: Vec<String>,
+        /// Remove a setting: back to the general or built-in default
+        #[arg(long)]
+        unset: Vec<String>,
+        /// With path=: don't ask before stopping the project's sessions
+        #[arg(long)]
+        yes: bool,
+    },
     /// Remove a project from tf: its sessions stop and its tf data moves to $TASKFLOW_HOME/removed/ (the repo folder is untouched)
     Remove {
         name: String,
@@ -63,11 +87,22 @@ enum Cmd {
     /// Create a project: tf init <name> <path>
     Init { name: String, path: String },
     /// List projects
-    Projects,
-    /// Manage projects: tf project remove <name>
+    Projects {
+        /// List only archived projects, with the date
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Manage projects: tf project settings | archive | restore | remove
     Project {
         #[command(subcommand)]
         action: ProjectCmd,
+    },
+    /// Show or change the general settings (all projects): tf settings [key=value…]
+    Settings {
+        args: Vec<String>,
+        /// Remove a setting: back to the built-in default
+        #[arg(long)]
+        unset: Vec<String>,
     },
     /// New task (into Backlog) or subtask (--parent)
     New {
@@ -294,9 +329,12 @@ enum Cmd {
         /// Only print what would be done
         #[arg(long)]
         dry_run: bool,
-        /// Shut the session server down even if a main session is busy
+        /// Shut the session server down even if a session is busy (background commands stop too)
         #[arg(long)]
         force: bool,
+        /// Shut it down although sessions run background commands (those stop for good); busy sessions still skip it
+        #[arg(long)]
+        stop_background: bool,
     },
     /// The dispatcher: starts leads when tasks are ready
     Daemon {
@@ -367,7 +405,9 @@ enum SessionCmd {
         #[arg(long, default_value = session::MAIN)]
         name: String,
     },
-    /// Restart a running session (stop it, start `claude --resume` with the same id); --all: every running one
+    /// Restart a running session (stop it, start `claude --resume` with the same id); --all: every running one.
+    /// In a terminal it asks first when a session is busy or runs a background command (that one is stopped
+    /// for good); without a terminal it does not ask and says what was cut or stopped
     Restart {
         project: Option<String>,
         /// extra session name (default main)
@@ -459,10 +499,13 @@ fn author(cli: &Cli) -> String {
     match std::env::var("TF_AS") {
         Ok(a) if a == "lead" => a,
         Ok(a) if a != "main" => a,
-        _ => origin::detect_here("").author.unwrap_or_else(|| match std::env::var("TF_AS") {
-            Ok(a) => a,
-            Err(_) => "you".into(),
-        }),
+        // the ticket's project decides whether a session is named with its own
+        _ => origin::detect_here(&tf_core::find_project(cli.project.as_deref()).map(|p| p.name).unwrap_or_default()).author.unwrap_or_else(
+            || match std::env::var("TF_AS") {
+                Ok(a) => a,
+                Err(_) => "you".into(),
+            },
+        ),
     }
 }
 
@@ -481,9 +524,14 @@ fn lead_filing(cli: &Cli, t: &Tracker, link: Option<&str>) -> Option<(String, St
     let inherited = t.get(&src).ok().and_then(|c| c.front.get("created_by")).filter(|s| !s.trim().is_empty());
     let (created, origin) = match inherited {
         Some(c) => {
+            let c = ops::real_author(&c, &session::known_sessions());
             let first = c.split(" · ").next().unwrap_or("");
-            let name = first.split_once('/').map(|x| x.1).unwrap_or(first);
-            let origin = if name.starts_with("T-") { format!("lead({name})") } else { format!("main({name})") };
+            let (own, name) = first.split_once('/').unwrap_or((project, first));
+            let origin = match name {
+                n if n.starts_with("T-") => format!("lead({n})"),
+                n if own == project => format!("main({n})"),
+                n => format!("main({own}/{n})"),
+            };
             (format!("{c} · via {src}"), origin)
         }
         None => {
@@ -518,6 +566,21 @@ fn stdin_if_dash(s: &str) -> Result<String> {
     } else {
         Ok(s.to_string())
     }
+}
+
+/// A y/N question on the terminal; without one the command must be given `--yes`.
+fn confirm(no_tty: &str, question: &str, declined: &str) -> Result<()> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        bail!("{no_tty}");
+    }
+    eprint!("{question} [y/N] ");
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    if !matches!(answer.trim(), "y" | "Y" | "yes") {
+        bail!("{declined}");
+    }
+    Ok(())
 }
 
 fn tracker(cli: &Cli) -> Result<Tracker> {
@@ -585,31 +648,68 @@ fn run() -> Result<()> {
             let p = store::init_project(name, path)?;
             println!("project {} → {}", p.name, p.dir.join("PROJECT.md").display());
         }
-        Cmd::Project { action: ProjectCmd::Remove { name, yes } } => {
-            use std::io::IsTerminal;
+        Cmd::Project { action: ProjectCmd::Archive { name, yes } } => {
             let p = tf_core::find_project(Some(name))?;
             if let Some(why) = ops::remove_blocker(&Tracker::load(p.clone())?) {
                 bail!("{why}");
             }
             if !yes {
-                if !std::io::stdin().is_terminal() {
-                    bail!("remove stops the project's sessions and takes it off the list; pass --yes to confirm");
-                }
-                eprint!(
-                    "Remove project {}? Its sessions and terminals stop; its tasks and runs move to {}/removed/ (the repo folder is not touched). [y/N] ",
-                    p.name,
-                    store::home().display()
-                );
-                let mut answer = String::new();
-                std::io::stdin().read_line(&mut answer)?;
-                if !matches!(answer.trim(), "y" | "Y" | "yes") {
-                    bail!("not removed");
+                confirm(
+                    "archive stops the project's sessions and hides it; pass --yes to confirm",
+                    &format!("Archive project {name}? Its sessions and terminals stop (undo: tf project restore {name})."),
+                    "not archived",
+                )?;
+            }
+            // run from the project's own terminal, stopping it hangs this process up: keep going
+            // until every one is stopped, and don't panic when the output is gone
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+            ops::archive_project(name)?;
+            let _ = writeln!(std::io::stdout(), "project {name} archived; bring it back with: tf project restore {name}");
+        }
+        Cmd::Project { action: ProjectCmd::Settings { args, unset, yes } } => {
+            let ask = |no_tty: &str, question: &str| confirm(no_tty, question, "folder not changed");
+            let ask: Option<settings_cli::Confirm> = if *yes { None } else { Some(&ask) };
+            settings_cli::run_project(args, unset, cli.project.as_deref(), &who, ask, &mut std::io::stdout())?
+        }
+        Cmd::Settings { args, unset } => settings_cli::run_general(args, unset, &mut std::io::stdout())?,
+        Cmd::Project { action: ProjectCmd::Restore { name } } => {
+            ops::restore_project(name)?;
+            println!("project {name} restored; its sessions start when you open them");
+        }
+        Cmd::Project { action: ProjectCmd::Remove { name, yes } } => {
+            let p = tf_core::find_any_project(name)?;
+            if let Some(why) = ops::remove_blocker(&Tracker::load(p.clone())?) {
+                bail!("{why}");
+            }
+            if !yes {
+                confirm(
+                    "remove stops the project's sessions and takes it off the list; pass --yes to confirm",
+                    &format!(
+                        "Remove project {}? Its sessions and terminals stop; its tasks and runs move to {}/removed/ (the repo folder is not touched).",
+                        p.name,
+                        store::home().display()
+                    ),
+                    "not removed",
+                )?;
+            }
+            // as in archive: stopping the project's own terminal hangs this process up
+            unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+            let dest = ops::remove_project(name)?;
+            let _ = writeln!(
+                std::io::stdout(),
+                "project {name} removed; its data is in {} (move it back to projects/ to restore)",
+                dest.display()
+            );
+        }
+        Cmd::Projects { archived: true } => {
+            for p in list_all_projects()? {
+                if let Some(date) = p.archived() {
+                    let path = p.path.as_ref().map(|x| x.display().to_string()).unwrap_or_default();
+                    println!("{}\tarchived {date}\t{path}", p.name);
                 }
             }
-            let dest = ops::remove_project(name)?;
-            println!("project {name} removed; its data is in {} (move it back to projects/ to restore)", dest.display());
         }
-        Cmd::Projects => {
+        Cmd::Projects { archived: false } => {
             for p in list_projects()? {
                 let t = Tracker::load(p.clone())?;
                 let att = t.tasks().filter(|c| needs_you(c)).count();
@@ -670,7 +770,7 @@ fn run() -> Result<()> {
                 let ps = if *all { list_projects()? } else { vec![find_project(cli.project.as_deref())?] };
                 stats::tools(ps, since.as_deref(), *rebuild)?
             }
-            StatsCmd::Push => stats::push(list_projects()?)?,
+            StatsCmd::Push => stats::push(list_all_projects()?)?,
         },
         Cmd::Todo { ids } => {
             let mut t = tracker(&cli)?;
@@ -835,7 +935,7 @@ fn run() -> Result<()> {
         Cmd::Hub { action } => hub::run(action)?,
         Cmd::UpdateCheck => update::run_cli(),
         Cmd::Update { check, force } => update::run_update(*check, *force).map_err(|e| anyhow::anyhow!(e))?,
-        Cmd::Restart { dry_run, force } => restart::run(*dry_run, *force)?,
+        Cmd::Restart { dry_run, force, stop_background } => restart::run(*dry_run, *force, *stop_background)?,
         Cmd::Daemon { action } => match action {
             DaemonCmd::Run => daemon::run_forever()?,
             DaemonCmd::Start => println!("tf daemon running (pid {}); ToDo tasks start on their own", daemon::start()?.0),
@@ -1061,11 +1161,16 @@ fn usage_cmd(t: &Tracker) {
 fn show(t: &Tracker, id: &str) -> Result<()> {
     let c = t.get(id)?;
     print!("{}", c.render());
-    if let Some(l) = ops::created_by_label(c) {
+    if let Some(l) = ops::created_by_label(c, &session::known_sessions()) {
         println!("\n── {l}");
     }
     if let Some(l) = phase::line(t, c) {
         println!("\n── Now: {l}");
+    }
+    // what ran, by the latest run; a subtask's record is kept with its task
+    let models = tf_core::models::Models::load(&t.project.runs_dir().join(c.id().split('.').next().unwrap_or_default()));
+    for l in model_lines(t, c, &models) {
+        println!("\n── {l}");
     }
     let u = usage::dir_usage(&t.project.runs_dir().join(c.id()));
     if !u.is_empty() {
@@ -1078,7 +1183,8 @@ fn show(t: &Tracker, id: &str) -> Result<()> {
         for s in subs {
             let depth = s.id().matches('.').count();
             let pad = "  ".repeat(depth);
-            let model = format!("worker({}, {})", s.front.get("model").unwrap_or_default(), worker_effort_label(t));
+            let ran = models.worker(&s.id(), &s.front.get("model").unwrap_or_default());
+            let model = format!("worker({ran}, {})", worker_effort_label(t));
             let att = s.front.get("attempts").filter(|a| a != "0").map(|a| format!(" attempt {a}")).unwrap_or_default();
             println!("{pad}{} {:<8} {} {}{}{}", model::icon(&s.status()), s.id(), model, blockers_str(t, s), s.title(), att);
         }
@@ -1088,6 +1194,19 @@ fn show(t: &Tracker, id: &str) -> Result<()> {
         println!("\n── Waiting for: {}", blockers_str(t, c));
     }
     Ok(())
+}
+
+/// `tf show`'s lines on the lead, the card's own worker (a subtask) and the last reviewer.
+fn model_lines(t: &Tracker, c: &tf_core::Card, models: &tf_core::models::Models) -> Vec<String> {
+    let auto = c.front.get("lead_using_auto").as_deref() == Some("yes");
+    let mut out: Vec<String> = models.lead_label(c.front.get("lead_using").as_deref(), auto).into_iter().collect();
+    if let Some(w) = models.workers.get(&c.id()) {
+        out.push(format!("worker({}, {})", tf_core::models::display(w), worker_effort_label(t)));
+    }
+    if c.parent().is_none() {
+        out.extend(models.reviewer_label().map(|r| format!("last reviewer {r}")));
+    }
+    out
 }
 
 /// The project's worker effort for display ("default" when unset).
@@ -1116,10 +1235,12 @@ mod author_tests {
 
     #[test]
     fn author_and_created_by() {
+        let _env = crate::test_env::home_lock();
         let t = card_tracker();
         let cli = |a: &[&str]| Cli::parse_from(["tf"].iter().chain(a.iter()));
         std::env::set_var("TF_AS", "main");
         std::env::set_var("TF_SESSION", "s");
+        std::env::remove_var("TF_PROJECT");
         std::env::set_var("CLAUDE_SESSION_ID", "x");
         std::env::remove_var("TF_TASK");
         for c in [cli(&[]), cli(&["--as", "main"])] {
@@ -1142,6 +1263,14 @@ mod author_tests {
         assert_eq!(lead_filing(&w, &t, Some("T-5")).unwrap().1, "worker(sonnet) T-5.1 for main(s)");
         assert_eq!(lead_filing(&c, &t, Some("T-5")).unwrap().1, "main(s) via T-5 lead");
         assert_eq!(lead_filing(&cli(&[]), &t, Some("T-6")).unwrap().1, "lead(T-6) via T-6 lead");
+        // a ticket filed by a session of another project, inherited by a lead here
+        std::fs::write(
+            t.project.dir.join("tasks/T-7.md"),
+            "---\nid: T-7\ntitle: \"c\"\nstatus: in_progress\ncreated_by: \"shop/ideas · claude c2\"\n---\n\n## History\n",
+        )
+        .unwrap();
+        let t = Tracker::load(t.project.clone()).unwrap();
+        assert_eq!(lead_filing(&c, &t, Some("T-7")).unwrap().1, "main(shop/ideas) via T-7 lead");
         std::env::remove_var("TF_AS");
         std::env::remove_var("TF_SESSION");
         std::env::remove_var("TF_TASK");

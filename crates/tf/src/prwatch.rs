@@ -32,8 +32,7 @@ const DEFAULT_BACKOFF: u64 = 120;
 
 /// `pr_watch` of the project (PROJECT.md) wins over the machine default (config.yml); default on.
 pub fn enabled(project_value: Option<&str>, global_value: Option<&str>) -> bool {
-    let v = project_value.filter(|v| !v.is_empty()).or(global_value).unwrap_or("on");
-    !matches!(v.trim().to_lowercase().as_str(), "off" | "no" | "false" | "0")
+    tf_core::settings::pr_watch_on(project_value, global_value)
 }
 
 // ---------- PR link ----------

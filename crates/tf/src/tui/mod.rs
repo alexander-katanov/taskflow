@@ -8,7 +8,9 @@
 mod card;
 mod data;
 mod draw;
+mod folder;
 mod form;
+mod general;
 mod input;
 mod keymap;
 mod keys;
@@ -16,33 +18,47 @@ mod layout;
 mod mouse;
 mod overlay;
 mod picker;
+mod redraw;
+mod restarts;
 mod sessions;
 mod settings;
+mod spaces;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_spaces;
 mod toolsui;
 
-use self::{card::*, data::*, draw::*, form::*, input::*, layout::*, overlay::*, picker::*, sessions::*, toolsui::*};
+use self::{
+    card::*, data::*, draw::*, form::*, input::*, layout::*, overlay::*, picker::*, redraw::*, sessions::*, settings::*, spaces::*,
+    toolsui::*,
+};
+use crate::adapters::wait::Wake;
 use crate::adapters::{Procs, RealProcs};
 use crate::dispatch_events::{self, DispAction, Dot};
 use crate::session::{self, Attached};
 use crate::{blockers_str, daemon, impediment_reason, last_question, ops, run};
 use anyhow::Result;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
-use ratatui::{DefaultTerminal, Frame};
+use ratatui::{Frame, Terminal};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 use tf_core::model::{self, ATTENTION};
 use tf_core::store::{self, progress};
-use tf_core::{list_projects, Card, NewTask, Project, Tracker};
+use tf_core::{list_projects_cached, Card, CardCache, NewTask, Project, Tracker};
 
 const REFRESH: Duration = Duration::from_secs(1);
+/// How long a flash message stays in the footer.
+const FLASH: Duration = Duration::from_secs(6);
+/// The longest sleep, in case a resize signal does not interrupt it.
+const IDLE_CAP: Duration = Duration::from_millis(250);
 /// An action that blocks the UI this long is logged as `tui.stall`.
 const STALL: Duration = Duration::from_millis(300);
 
@@ -69,7 +85,6 @@ fn working_line(stop: &std::sync::atomic::AtomicBool) -> bool {
     shown
 }
 const WHO: &str = "you";
-/// Editable project settings: key and its choices (empty: a number).
 const SOUND: &str = "/System/Library/Sounds/Glass.aiff";
 
 /// The terminal reports modified Enter (shift+enter) apart from plain Enter.
@@ -80,7 +95,9 @@ pub fn open(project: Option<&str>) -> Result<()> {
     if let Some(w) = crate::accounts::projects_warnings(&app.accounts.0).first() {
         app.flash(format!("{w} (tf doctor)"), true);
     }
-    let mut term = ratatui::init();
+    // init() sets up the screen and the panic hook; the frames go through our own backend
+    drop(ratatui::init());
+    let mut term = Terminal::new(Quiet::new(CrosstermBackend::new(std::io::stdout())))?;
     use ratatui::crossterm::{event as ev, execute};
     let _ = execute!(std::io::stdout(), ev::EnableBracketedPaste);
     // lets us tell shift+enter from enter and see ctrl+] reliably, where the terminal supports it
@@ -175,6 +192,8 @@ enum InputKind {
     Account(AcctPick),
     /// settings: free text for an account row (the value is `field` of account `idx`; idx == len adds one)
     AcctText(usize, AcctField),
+    /// settings: a typed value of this key, on the general screen (true) or the project's
+    Setting(bool, &'static str),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -236,6 +255,8 @@ struct App {
     /// the search of the dispatcher view (key /): the query, kept while it is applied; not saved
     disp_search: String,
     msg: Option<(String, bool, Instant)>,
+    /// wakes the main loop when the attached session has output
+    wake: Wake,
     /// attention keys you have opened (persisted)
     seen: HashSet<String>,
     /// attention keys present at the previous scan (for the sound)
@@ -246,12 +267,18 @@ struct App {
     outdated: Vec<&'static str>,
     /// installed build, when this TUI runs another one (it must be reopened)
     tui_old: Option<String>,
-    /// busy sessions the last restart skipped (the banner names them)
-    skipped_busy: Vec<String>,
+    /// sessions the last restart skipped the server for (the banner names them)
+    skipped: crate::restart::Active,
+    /// sessions the open "restart tf" / "restart the tf server" question named
+    restart_asked: crate::restart::Active,
     /// where the banner was drawn (a click restarts)
     banner_area: Rect,
     /// PR events up to this time were already shown (an approved PR flashes once)
     pr_events_ts: u64,
+    /// the events file as last read for that
+    pr_events_stamp: Option<(u64, u64, std::time::SystemTime)>,
+    /// parsed cards, for refresh() only: whatever edits a card loads it from disk
+    cards: CardCache,
     /// a newer release to tell about (not dismissed), its banner row, and the info page
     update: Option<crate::update::Release>,
     update_area: Rect,
@@ -264,6 +291,10 @@ struct App {
     pane_height: u16,
     /// parsed log: (path, file size) → entries
     log_cache: Option<LogCache>,
+    /// the open card's `models.json`, read again only when it changed
+    models_cache: tf_core::models::ModelsCache,
+    /// sessions of all projects, read again only when their files changed
+    known_cache: session::KnownCache,
     /// what the draw code shows from disk / other processes, loaded by refresh() and load_view()
     io: Loaded,
     /// sounds played (for tests)
@@ -276,8 +307,15 @@ struct App {
     /// panes at the last draw (for mouse clicks)
     right: Rect,
     spaces_area: Rect,
-    /// first visible project in the spaces panel
+    /// first visible row of the spaces panel
     spaces_off: usize,
+    /// (row of the current project, pane height, "… N more" below it) the window was last moved to
+    spaces_snap: Option<(usize, usize, bool)>,
+    /// open / closed groups of the spaces panel; saved in tui-groups (None: not saved, in tests)
+    groups: Groups,
+    groups_path: Option<std::path::PathBuf>,
+    /// `g` was pressed: the next key names a group
+    pending_g: bool,
     tasks_area: Rect,
     /// the area holding the left column and the right pane at the last draw
     main_area: Rect,
@@ -288,8 +326,10 @@ struct App {
     last_border_click: Option<(Border, Instant)>,
     /// where the sizes are saved (None: not saved, in tests)
     layout_path: Option<std::path::PathBuf>,
-    /// settings tab: 0 General, 1 Auto model
+    /// project settings tab: 0 Project, 1 Auto model
     settings_tab: usize,
+    /// general settings tab: 0 General, 2 Accounts
+    gen_tab: usize,
     /// Auto model tab cursor: (risk row, column)
     auto_sel: (usize, usize),
     /// where the overlay was drawn (for tab clicks)
@@ -351,6 +391,13 @@ fn leads_label(running: usize, p: &Project) -> String {
 /// One row of the spaces list, `w` columns wide: marker, name, running leads (`w:N` / `w:N/M`), the
 /// ◉ live-session mark, and the waiting-for-you count at the right edge.
 fn space_line(s: &Space, cur: bool, live: bool, w: usize) -> Line<'static> {
+    // archived: only the name, dimmed; no leads figure, count or ✕
+    if is_archived(&s.project) {
+        let mark = if cur { "› " } else { "  " };
+        let name: String = s.project.name.chars().take(w.saturating_sub(2)).collect();
+        let st = Style::new().fg(Color::DarkGray);
+        return Line::from(vec![Span::raw(mark), Span::styled(name, if cur { st.bold() } else { st })]);
+    }
     let dot = if s.unseen > 0 {
         "● "
     } else if cur {
@@ -493,23 +540,29 @@ impl App {
             },
             disp_search: String::new(),
             msg: None,
+            wake: Wake::new()?,
             seen,
             known: HashSet::new(),
             first_scan: true,
             daemon_on: false,
             outdated: vec![],
             tui_old: None,
-            skipped_busy: vec![],
+            skipped: Default::default(),
+            restart_asked: Default::default(),
             banner_area: Rect::default(),
             update: None,
             update_area: Rect::default(),
             children: vec![],
             last_refresh: Instant::now(),
             pr_events_ts: crate::phase::now(),
+            pr_events_stamp: None,
+            cards: CardCache::default(),
             repaint: false,
             pane_lines: 0,
             pane_height: 0,
             log_cache: None,
+            models_cache: Default::default(),
+            known_cache: Default::default(),
             io: Loaded::default(),
             beeps: 0,
             sess: None,
@@ -518,6 +571,10 @@ impl App {
             right: Rect::default(),
             spaces_area: Rect::default(),
             spaces_off: 0,
+            spaces_snap: None,
+            groups: Groups::load(&groups_path()),
+            groups_path: Some(groups_path()),
+            pending_g: false,
             tasks_area: Rect::default(),
             main_area: Rect::default(),
             sizes: PaneSizes::load(&layout_path()),
@@ -525,6 +582,7 @@ impl App {
             last_border_click: None,
             layout_path: Some(layout_path()),
             settings_tab: 0,
+            gen_tab: 0,
             auto_sel: (0, 0),
             settings_rect: Default::default(),
             live: vec![],
@@ -552,9 +610,11 @@ impl App {
         app.refresh();
         let want = project.map(String::from).or_else(|| tf_core::find_project(None).ok().map(|p| p.name));
         if let Some(w) = want {
-            if let Some(i) = app.spaces.iter().position(|s| s.project.name == w) {
+            if let Some(i) = app.spaces.iter().position(|s| s.project.name == w && !is_archived(&s.project)) {
                 app.switch_project(i);
             } else if project.is_some() {
+                // an archived project gets the message that names the restore command
+                tf_core::find_project(project)?;
                 anyhow::bail!("no project {w}");
             }
         }
@@ -582,7 +642,7 @@ impl App {
         let installed = crate::restart::installed_build();
         self.tui_old = (installed != env!("TF_VERSION")).then_some(installed);
         if !self.outdated.contains(&"sessions") {
-            self.skipped_busy.clear();
+            self.skipped = Default::default();
         }
         self.update = crate::update::to_show();
         if self.update.is_none() && !self.has_overlay(OverlayKind::UpdateInfo) {
@@ -590,7 +650,9 @@ impl App {
         }
         self.refresh_live();
         self.flash_pr_events();
-        let projects = match list_projects() {
+        let cur_name = self.spaces.get(self.cur).map(|s| s.project.name.clone());
+        let was_active = self.spaces.get(self.cur).is_some_and(|s| !is_archived(&s.project));
+        let projects = match list_projects_cached(&mut self.cards, cur_name.as_deref()) {
             Ok(p) => p,
             Err(e) => {
                 self.flash(format!("{e:#}"), true);
@@ -600,15 +662,27 @@ impl App {
         let mut spaces = vec![];
         let mut now_keys = HashSet::new();
         let mut cur_tracker = None;
-        let cur_name = self.spaces.get(self.cur).map(|s| s.project.name.clone());
+        // the project to stay on, else the first active one
+        let target = cur_name
+            .clone()
+            .filter(|n| projects.iter().any(|p| p.name == *n))
+            .or_else(|| projects.iter().find(|p| !is_archived(p)).or(projects.first()).map(|p| p.name.clone()));
         for p in projects {
-            let Ok(t) = Tracker::load(p.clone()) else { continue };
+            // archived: never waiting or running; its tasks are read only while it is selected
+            if is_archived(&p) {
+                if target.as_deref() == Some(p.name.as_str()) {
+                    cur_tracker = Tracker::load_cached(p.clone(), &mut self.cards).ok();
+                }
+                spaces.push(Space { project: p, waiting: 0, unseen: 0, running: 0 });
+                continue;
+            }
+            let Ok(t) = Tracker::load_cached(p.clone(), &mut self.cards) else { continue };
             let keys: Vec<String> = t.tasks().filter_map(|c| attention_key(&p, c)).collect();
             let unseen = keys.iter().filter(|k| !self.seen.contains(*k)).count();
             let waiting = keys.len();
             let running = t.tasks().filter(|c| run::running_lead(&t, &c.id()).is_some()).count();
             now_keys.extend(keys);
-            if cur_name.as_deref() == Some(p.name.as_str()) || (cur_name.is_none() && spaces.is_empty()) {
+            if target.as_deref() == Some(p.name.as_str()) {
                 cur_tracker = Some(t);
             }
             spaces.push(Space { project: p, waiting, unseen, running });
@@ -620,10 +694,13 @@ impl App {
         // forget opened keys that are no longer waiting, so the file stays small
         self.seen.retain(|k| now_keys.contains(k));
         self.known = now_keys;
-        self.cur = cur_name.and_then(|n| spaces.iter().position(|s| s.project.name == n)).unwrap_or(0);
+        self.cur = target.and_then(|n| spaces.iter().position(|s| s.project.name == n)).unwrap_or(0);
         self.spaces = spaces;
+        if let Some(name) = self.cur_archived().filter(|n| was_active && cur_name.as_ref() == Some(n)) {
+            self.drop_archived(&name);
+        }
         if cur_tracker.is_none() {
-            cur_tracker = self.spaces.get(self.cur).and_then(|s| Tracker::load(s.project.clone()).ok());
+            cur_tracker = self.spaces.get(self.cur).and_then(|s| Tracker::load_cached(s.project.clone(), &mut self.cards).ok());
         }
         self.tracker = cur_tracker;
         self.build_rows();
@@ -633,6 +710,12 @@ impl App {
 
     /// A PR the watcher saw approved: one flash.
     fn flash_pr_events(&mut self) {
+        // taken before reading: an event appended in between is read next time
+        let stamp = dispatch_events::stamp();
+        if stamp == self.pr_events_stamp {
+            return;
+        }
+        self.pr_events_stamp = stamp;
         let from = self.pr_events_ts;
         let ev = dispatch_events::tail(40);
         if let Some(e) = ev.iter().rev().find(|e| e.kind == "pr_approved" && e.ts > from) {
@@ -667,6 +750,8 @@ impl App {
             let n_archived = t.archived().count();
             let p = &t.project;
             let att: Vec<&Card> = tasks.iter().filter(|c| attention_key(p, c).is_some()).copied().collect();
+            // nothing waits for you in an archived project
+            let att_title = if is_archived(p) { "ON HOLD" } else { "WAITING FOR YOU" };
             let by = |s: &str| tasks.iter().filter(|c| c.status() == s).copied().collect::<Vec<_>>();
             let group = |title: String, cards: &[&Card], rows: &mut Vec<Row>| {
                 if !cards.is_empty() {
@@ -674,7 +759,7 @@ impl App {
                     rows.extend(cards.iter().map(|c| Row::Task(c.id())));
                 }
             };
-            group("WAITING FOR YOU".into(), &att, &mut rows);
+            group(att_title.into(), &att, &mut rows);
             group("IN PROGRESS".into(), &by("in_progress"), &mut rows);
             group("TODO".into(), &by("todo"), &mut rows);
             let backlog = by("backlog");
@@ -699,10 +784,10 @@ impl App {
                 }
             }
         }
-        if let Some(t) = &self.tracker {
-            let extras: Vec<String> = session::extras(&t.project.name).unwrap_or_default().into_iter().map(|e| e.name).collect();
+        if let Some(t) = self.tracker.as_ref().filter(|t| !is_archived(&t.project)) {
+            let extras: Vec<String> = session::extras_in(&t.project.dir).unwrap_or_default().into_iter().map(|e| e.name).collect();
             rows.extend(session_rows(&extras));
-            let terms: Vec<String> = session::terminals(&t.project.name).unwrap_or_default().into_iter().map(|x| x.name).collect();
+            let terms: Vec<String> = session::terminals_in(&t.project.dir).unwrap_or_default().into_iter().map(|x| x.name).collect();
             rows.extend(terminal_rows(&terms));
         }
         self.rows = rows;
@@ -736,7 +821,7 @@ impl App {
     }
 
     fn mark_seen(&mut self) {
-        let Some(t) = &self.tracker else { return };
+        let Some(t) = self.tracker.as_ref().filter(|t| !is_archived(&t.project)) else { return };
         if let Some(k) = self.card().and_then(|c| attention_key(&t.project, c)) {
             if self.seen.insert(k) {
                 for s in &mut self.spaces {
@@ -793,12 +878,18 @@ impl App {
             self.sel = None;
             self.sel_sess = None;
             self.tracker = Tracker::load(self.spaces[i].project.clone()).ok();
+            if self.view == View::Session && is_archived(&self.spaces[i].project) {
+                self.hide_session();
+            }
             self.build_rows();
         }
     }
 
     /// Runs an edit against a freshly loaded tracker, then refreshes.
     fn act(&mut self, f: impl FnOnce(&mut Tracker) -> Result<String>) {
+        if self.refuse_archived() {
+            return;
+        }
         let Some(p) = self.spaces.get(self.cur).map(|s| s.project.clone()) else { return };
         let stop = std::sync::atomic::AtomicBool::new(false);
         let (r, shown) = std::thread::scope(|sc| {
@@ -821,31 +912,94 @@ impl App {
 
     // ---------- keys ----------
 
-    fn main_loop(&mut self, term: &mut DefaultTerminal) -> Result<()> {
+    /// Drops the flash message once its time is over; true when it did.
+    fn expire_flash(&mut self, now: Instant) -> bool {
+        let over = self.msg.as_ref().is_some_and(|m| now.saturating_duration_since(m.2) >= FLASH);
+        if over {
+            self.msg = None;
+        }
+        over
+    }
+
+    /// Takes in what happened by itself (session output, an ended flash, a due refresh) and tells
+    /// `pace` what of it needs a frame.
+    fn tick(&mut self, pace: &mut Pace) {
+        self.wake.clear();
+        match self.pump_session() {
+            Pumped::Output if self.view == View::Session => pace.output(),
+            Pumped::Ended => pace.changed(),
+            _ => {}
+        }
+        if self.expire_flash(Instant::now()) {
+            pace.changed();
+        }
+        if self.last_refresh.elapsed() >= REFRESH {
+            let _s = tf_core::trace::span("tui.refresh").min_ms(50);
+            self.refresh();
+            pace.changed();
+        }
+    }
+
+    /// Sleeps until input, session output or the next thing that is due; true when the terminal
+    /// has input.
+    fn sleep(&self, pace: &Pace) -> bool {
+        let now = Instant::now();
+        let due = pace.due_in(now);
+        let mut wait = REFRESH.saturating_sub(self.last_refresh.elapsed()).min(IDLE_CAP);
+        if let Some((_, _, at)) = &self.msg {
+            wait = wait.min((*at + FLASH).saturating_duration_since(now));
+        }
+        if let Some(d) = due {
+            wait = wait.min(d);
+        }
+        // output held back by the frame limit is drawn when due: more of it need not wake us
+        self.wake.wait(wait, self.view == View::Session && due.is_none())
+    }
+
+    fn main_loop<B: Backend>(&mut self, term: &mut Terminal<B>) -> Result<()> {
+        let mut pace = Pace::default();
+        pace.changed();
+        let mut tty_ready = false;
         while !self.quit {
-            self.pump_session();
-            let t0 = Instant::now();
-            term.draw(|f| self.draw(f))?;
-            if t0.elapsed() >= STALL {
-                tf_core::trace::record("tui.stall", t0.elapsed().as_millis() as u64, Some("draw"));
-            } else if t0.elapsed() >= Duration::from_millis(50) {
-                tf_core::trace::record("tui.frame", t0.elapsed().as_millis() as u64, None);
-            }
+            self.tick(&mut pace);
             if std::mem::take(&mut self.repaint) {
                 term.clear()?;
+                pace.changed();
             }
-            let wait = if self.view == View::Session { 15 } else { 250 };
-            if event::poll(Duration::from_millis(wait))? {
+            let t0 = Instant::now();
+            if pace.due_in(t0).is_some_and(|d| d.is_zero()) {
+                term.draw(|f| self.draw(f))?;
+                pace.drawn(t0);
+                if t0.elapsed() >= STALL {
+                    tf_core::trace::record("tui.stall", t0.elapsed().as_millis() as u64, Some("draw"));
+                } else if t0.elapsed() >= Duration::from_millis(50) {
+                    tf_core::trace::record("tui.frame", t0.elapsed().as_millis() as u64, None);
+                }
+            }
+            // crossterm may already hold parsed events: look there before sleeping on the fd
+            if !event::poll(Duration::ZERO)? {
+                // readable, yet crossterm had no event from it: don't spin until it takes it
+                if tty_ready {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                tty_ready = self.sleep(&pace);
+            }
+            if event::poll(Duration::ZERO)? {
+                // input, a resize or a focus change: draw at once
+                pace.changed();
+                tty_ready = false;
                 // handle everything queued (fast typing, pastes) before the next draw
                 loop {
                     let t0 = Instant::now();
                     tf_core::trace::window_start();
                     let kind = match event::read()? {
                         Event::Key(k) if k.kind != KeyEventKind::Release => {
+                            pace.typed(Instant::now());
                             self.on_key(k);
                             "key"
                         }
                         Event::Paste(t) => {
+                            pace.typed(Instant::now());
                             self.on_paste(&t);
                             "paste"
                         }
@@ -864,10 +1018,6 @@ impl App {
                         break;
                     }
                 }
-            }
-            if self.last_refresh.elapsed() >= REFRESH {
-                let _s = tf_core::trace::span("tui.refresh").min_ms(50);
-                self.refresh();
             }
         }
         Ok(())

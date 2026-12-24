@@ -42,22 +42,13 @@ impl App {
     /// project if needed); a conversation tf doesn't own gets its `claude --resume` command copied.
     pub(super) fn open_author(&mut self) {
         let Some(cb) = self.card().and_then(|c| c.front.get("created_by")).filter(|v| !v.trim().is_empty()) else { return };
-        let mut known = vec![];
-        for s in &self.spaces {
-            let p = &s.project.name;
-            let mut add = |name: String| {
-                for id in session::claude_ids(p, &name) {
-                    known.push(ops::KnownSession { project: p.clone(), name: name.clone(), id });
-                }
-            };
-            add(session::MAIN.to_string());
-            for e in session::extras(p).unwrap_or_default() {
-                add(e.name);
-            }
-        }
+        let known = session::known_in(&self.session_dirs());
         match ops::resolve_author(&cb, &known) {
             ops::Author::Session { project, name } => {
                 let Some(i) = self.spaces.iter().position(|s| s.project.name == project) else { return };
+                if is_archived(&self.spaces[i].project) {
+                    return self.flash_archived(&project);
+                }
                 self.switch_project(i);
                 self.sel_sess = Some(name.clone());
                 self.build_rows();
@@ -77,6 +68,9 @@ impl App {
         if name == DISP_KEY {
             return self.show_dispatcher();
         }
+        if self.refuse_archived() {
+            return;
+        }
         let Some(project) = self.spaces.get(self.cur).map(|s| s.project.name.clone()) else {
             self.no_project();
             return;
@@ -87,7 +81,7 @@ impl App {
         }
         if self.sess.is_none() {
             let (cols, rows) = self.pane_inner();
-            match Attached::open(&project, name, cols, rows) {
+            match Attached::open_waking(&project, name, cols, rows, self.wake.waker().ok()) {
                 Ok(a) => {
                     self.screen = vt100::Parser::new(rows, cols, session::SCROLLBACK);
                     self.sess = Some(a);
@@ -153,9 +147,9 @@ impl App {
         self.spaces.get(self.cur).map(|s| s.project.name.clone())
     }
 
-    /// Recent conversations of the current project's folder.
+    /// Recent conversations of the current project's folders (current and former).
     pub(super) fn recent(&self) -> Vec<session::Conversation> {
-        self.spaces.get(self.cur).and_then(|s| s.project.path.clone()).map(|p| session::recent_conversations(&p)).unwrap_or_default()
+        self.spaces.get(self.cur).map(|s| session::recent_conversations(&s.project)).unwrap_or_default()
     }
 
     /// Opens the conversation list (new session named `new_name`, or adoption by main when None).
@@ -227,41 +221,6 @@ impl App {
         }
     }
 
-    /// X / ↻: restarts the selected session (asks first when claude printed something in the last
-    /// seconds, i.e. is probably mid-turn). A session that isn't running has nothing to restart.
-    pub(super) fn restart_selected_session(&mut self) {
-        let Some(name) = self.sel_sess.clone() else { return };
-        if name == DISP_KEY {
-            return self.dispatcher_action();
-        }
-        if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
-            return self.restart_terminal(t);
-        }
-        let Some(project) = self.cur_project() else { return };
-        self.refresh_live();
-        let Some(s) = self.live.iter().find(|s| s.project == project && s.name == name) else {
-            self.flash(format!("session '{name}' isn't running; the next open starts it"), false);
-            return;
-        };
-        if let Some(info) = session::outdated_server() {
-            // an older server ignores or rejects the restart: offer to restart the server itself
-            self.show_input(Input::new(
-                InputKind::Confirm(name.clone(), Action::RestartServer),
-                format!("{}: R restart it? All sessions stop and resume on the next open (y / esc)", info.older_message()),
-            ));
-            return;
-        }
-        let busy = s.is_busy();
-        if busy {
-            self.show_input(Input::new(
-                InputKind::Confirm(name.clone(), Action::RestartSession),
-                format!("Restart session '{name}'? Claude is busy; the turn in progress is cut (y / esc)"),
-            ));
-        } else {
-            self.restart_session(&name);
-        }
-    }
-
     /// Y / ⧉: copies the command that continues the selected session outside tf. A session that is
     /// running in tf too is a second writer of one transcript, so it then asks: stop it here (y) or
     /// keep it (anything else).
@@ -305,106 +264,6 @@ impl App {
         }
     }
 
-    /// Restarts the tf server (stops every session; they resume with --resume), then reopens the
-    /// session shown in the pane.
-    /// Banner click: asks before restarting the old parts; only `y` confirms.
-    pub(super) fn ask_restart_tf(&mut self) {
-        if self.outdated.is_empty() {
-            return;
-        }
-        let busy = if self.outdated.contains(&"sessions") { crate::restart::busy_sessions() } else { vec![] };
-        let mut q = format!("Restart tf: {}?", self.outdated.join(", "));
-        if !busy.is_empty() {
-            q.push_str(&format!(" Session {} is busy: its current turn will be cut.", busy.join(", ")));
-        }
-        q.push_str(" (y / any other key: no)");
-        let force = if busy.is_empty() { "" } else { "force" };
-        self.show_input(Input::new(InputKind::Confirm(force.into(), Action::RestartTf), q));
-    }
-
-    /// Restarts what is old (the dispatcher, the session server); running leads are not touched.
-    /// The TUI itself is not re-executed: reopen it to run the new build.
-    pub(super) fn restart_tf_with(&mut self, force: bool) {
-        let shown = self.sess.as_ref().map(|a| (a.project.clone(), a.name.clone()));
-        let mut out = vec![];
-        let mut failed = false;
-        let mut skipped = false;
-        self.skipped_busy.clear();
-        if self.outdated.contains(&"dispatcher") {
-            match crate::restart::restart_dispatcher_now() {
-                Ok(l) => out.push(l),
-                Err(e) => {
-                    failed = true;
-                    out.push(format!("dispatcher FAILED: {e:#}"));
-                }
-            }
-        }
-        if self.outdated.contains(&"sessions") {
-            self.sess = None;
-            match crate::restart::restart_server_now(force) {
-                Ok(l) => {
-                    if crate::restart::is_skipped(&l) {
-                        skipped = true;
-                        self.skipped_busy = crate::restart::skipped_busy(&l);
-                    }
-                    out.push(l);
-                }
-                Err(e) => {
-                    failed = true;
-                    out.push(format!("session server FAILED: {e:#}"));
-                }
-            }
-            if let (Some((p, n)), true) = (shown, self.cur_project().is_some()) {
-                if self.cur_project().as_deref() == Some(p.as_str()) {
-                    self.open_session_named(&n);
-                }
-            }
-        }
-        out.push("reopen this TUI to run the new build".into());
-        self.repaint = true;
-        self.flash(out.join(" · "), failed || skipped);
-        self.refresh();
-    }
-
-    pub(super) fn restart_server(&mut self, name: &str) {
-        let Some(project) = self.cur_project() else { return };
-        let shown = self.sess.as_ref().is_some_and(|a| a.project == project && a.name == name);
-        self.sess = None;
-        self.repaint = true;
-        match session::restart_server() {
-            Ok(()) => {
-                self.flash("tf server restarted; sessions resume when opened", false);
-                if shown {
-                    self.open_session_named(name);
-                }
-            }
-            Err(e) => self.flash(format!("{e:#}"), true),
-        }
-        self.refresh_live();
-    }
-
-    pub(super) fn restart_session(&mut self, name: &str) {
-        if let Some(t) = name.strip_prefix(session::TERM_PREFIX) {
-            return self.restart_terminal(t);
-        }
-        let Some(project) = self.cur_project() else { return };
-        let shown = self.sess.as_ref().is_some_and(|a| a.project == project && a.name == name);
-        if shown {
-            // drop our connection first: the old process's exit must not close the pane
-            self.sess = None;
-        }
-        match session::restart_request(&project, name) {
-            Ok(_) => {
-                self.flash(format!("session '{name}' restarted"), false);
-                if shown {
-                    self.open_session_named(name);
-                }
-            }
-            Err(e) => self.flash(format!("{e:#}"), true),
-        }
-        self.refresh_live();
-    }
-
     /// x: closes the selected extra session (asks first if it is running).
     pub(super) fn close_selected_session(&mut self) {
         let Some(name) = self.sel_sess.clone() else { return };
@@ -439,19 +298,21 @@ impl App {
     /// `i` / the [+] in the spaces box: the folder picker of the new-project flow.
     pub(super) fn open_project_picker(&mut self) {
         let start = std::env::current_dir().unwrap_or_else(|_| store::expand_tilde("~"));
-        let known = self.spaces.iter().filter_map(|s| s.project.path.clone()).collect();
+        let known = self.spaces.iter().filter(|s| !is_archived(&s.project)).filter_map(|s| s.project.path.clone()).collect();
         self.show_picker(Picker::new(start, known));
     }
 
     pub(super) fn ask_remove_project(&mut self, i: usize) {
         let Some(s) = self.spaces.get(i) else { return };
         let name = s.project.name.clone();
+        if is_archived(&s.project) {
+            return self.flash_archived(&name);
+        }
         if let Some(why) = Tracker::load(s.project.clone()).ok().and_then(|t| ops::remove_blocker(&t)) {
             self.flash(why, true);
             return;
         }
-        let live = self.live.iter().filter(|l| l.project == name).count() + self.live_terms.iter().filter(|l| l.project == name).count();
-        let stops = if live > 0 { format!("its {live} running session(s) / terminal(s) stop, ") } else { String::new() };
+        let stops = self.stops_note(&name);
         self.show_input(Input::new(
             InputKind::Confirm(name.clone(), Action::RemoveProject),
             format!(
@@ -464,18 +325,63 @@ impl App {
     pub(super) fn remove_project(&mut self, name: &str) {
         match ops::remove_project(name) {
             Ok(dest) => {
-                if self.sess.as_ref().is_some_and(|a| a.project == name) {
-                    self.hide_session();
-                    self.view = View::Empty;
-                }
-                self.last_sess.remove(name);
-                self.sel = None;
-                self.sel_sess = None;
-                self.refresh();
+                self.forget_project(name);
                 self.flash(format!("project '{name}' removed; its data is in {}", dest.display()), false);
             }
             Err(e) => self.flash(format!("{e:#}"), true),
         }
+    }
+
+    pub(super) fn ask_archive_project(&mut self, i: usize) {
+        let Some(s) = self.spaces.get(i) else { return };
+        let name = s.project.name.clone();
+        if let Some(why) = Tracker::load(s.project.clone()).ok().and_then(|t| ops::remove_blocker(&t)) {
+            self.flash(why, true);
+            return;
+        }
+        let stops = self.stops_note(&name);
+        self.show_input(Input::new(
+            InputKind::Confirm(name.clone(), Action::ArchiveProject),
+            format!("Archive project '{name}'? {stops}bring it back with `tf project restore {name}` (y / esc)"),
+        ));
+    }
+
+    pub(super) fn archive_project(&mut self, name: &str) {
+        match ops::archive_project(name) {
+            Ok(()) => {
+                self.forget_project(name);
+                // it moved to ARCHIVED: go on with an active project
+                if self.cur_archived().is_some() {
+                    if let Some(i) = self.spaces.iter().position(|s| !is_archived(&s.project)) {
+                        self.switch_project(i);
+                    }
+                }
+                self.flash(format!("project '{name}' archived; bring it back with `tf project restore {name}`"), false);
+            }
+            Err(e) => self.flash(format!("{e:#}"), true),
+        }
+    }
+
+    /// The part of a confirmation that says what running processes of the project will stop.
+    fn stops_note(&self, name: &str) -> String {
+        let live = self.live.iter().filter(|l| l.project == name).count() + self.live_terms.iter().filter(|l| l.project == name).count();
+        if live > 0 {
+            format!("its {live} running session(s) / terminal(s) stop, ")
+        } else {
+            String::new()
+        }
+    }
+
+    /// The project left the list (removed or archived): drop what the screen holds of it.
+    fn forget_project(&mut self, name: &str) {
+        if self.sess.as_ref().is_some_and(|a| a.project == name) {
+            self.hide_session();
+            self.view = View::Empty;
+        }
+        self.last_sess.remove(name);
+        self.sel = None;
+        self.sel_sess = None;
+        self.refresh();
     }
 
     pub(super) fn close_session(&mut self, name: &str) {
@@ -624,11 +530,13 @@ impl App {
         self.refresh_live();
     }
 
-    pub(super) fn pump_session(&mut self) {
-        let Some(a) = &self.sess else { return };
+    pub(super) fn pump_session(&mut self) -> Pumped {
+        let Some(a) = &self.sess else { return Pumped::Nothing };
         let name = a.name.clone();
         let mut end: Option<(String, bool)> = None;
+        let mut got = Pumped::Nothing;
         while let Ok(ev) = a.rx.try_recv() {
+            got = Pumped::Output;
             match ev {
                 session::Event::Output(b) => self.screen.process(&b),
                 session::Event::Snapshot(b) => {
@@ -661,7 +569,9 @@ impl App {
             // a shell that exited by itself deleted its record: the row goes
             self.build_rows();
             self.flash(m, err);
+            got = Pumped::Ended;
         }
+        got
     }
 
     pub(super) fn session_key(&mut self, k: KeyEvent) {
